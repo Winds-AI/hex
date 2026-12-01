@@ -10,6 +10,9 @@
 //! L2-normalised embeddings and depend on the embedding model (see report.md for the measured table).
 use std::collections::BTreeMap;
 
+/// Dense checks every slot owes after a new slot or voice appears (adaptive cadence).
+const DENSE_AFTER_NEW: u32 = 2;
+
 #[derive(Clone, Copy, Debug)]
 pub struct IdParams {
     /// Same voice if cosine to the speaker's centroid >= this.
@@ -25,6 +28,15 @@ pub struct IdParams {
     /// Shortest clean speech that may be embedded at the end of a turn run.
     pub emb_min_sec: f64,
     pub emb_max_sec: f64,
+    /// Adaptive cadence (0.1.3): a mature, calm slot is only drift-checked once per this many seconds of clean
+    /// speech: it skips (does not buffer) clean speech until `emb_sparse_sec - emb_target_sec` has passed, then
+    /// collects and embeds the next `emb_target_sec` as usual. Each check is therefore an ordinary ~4 s call, and
+    /// skipped speech never pins live finality. <= emb_target_sec turns it off.
+    pub emb_sparse_sec: f64,
+    /// A slot's voice counts as mature once its id holds this much embedded speech.
+    pub mature_sec: f64,
+    /// Sparse cadence only while the share of recent "diffuse" frames (speech no slot holds) is below this.
+    pub sparse_diffuse_max: f64,
     /// A speaker's centroid must hold this much embedded speech before it is used to detect a change.
     pub trust_sec: f64,
     /// Turn embedding checks off entirely (slots map 1:1 to ids).
@@ -35,7 +47,7 @@ pub struct IdParams {
 impl Default for IdParams {
     fn default() -> Self {
         // Values for wespeaker ResNet34-LM; replaced by the measured table (report.md section 5).
-        IdParams { t_same: 0.45, t_diff: 0.20, t_return: 0.55, t_merge: 0.70, emb_target_sec: 4.0, emb_min_sec: 1.5, emb_max_sec: 10.0, trust_sec: 8.0, enabled: true, merge: true }
+        IdParams { t_same: 0.45, t_diff: 0.20, t_return: 0.55, t_merge: 0.70, emb_target_sec: 4.0, emb_min_sec: 1.5, emb_max_sec: 10.0, emb_sparse_sec: 48.0, mature_sec: 36.0, sparse_diffuse_max: 0.15, trust_sec: 8.0, enabled: true, merge: true }
     }
 }
 
@@ -86,6 +98,10 @@ pub struct Tracker {
     slot_hist: Vec<Vec<(f64, u32)>>,
     buf: Vec<Vec<(f64, f64)>>,
     buf_sec: Vec<f64>,
+    /// Clean speech skipped (sparse cadence) since the slot's last embedding.
+    skip_sec: Vec<f64>,
+    /// Dense checks each slot still owes after a new slot / new voice appeared (sparse cadence waits for 0).
+    dense_owed: Vec<u32>,
     suspect: Vec<Option<Suspect>>,
     pub relabels: Vec<Relabel>,
     pub embeddings_computed: u64,
@@ -93,11 +109,15 @@ pub struct Tracker {
     pub embed_audio_sec: f64,
     /// Bumped whenever any span's speaker id may have changed (rebinding, returning voice, merge).
     pub version: u64,
+    /// Slots per diarizer stream (epoch).
+    k: usize,
+    /// Share of recent diffuse frames, set by the stream processor before each batch of decisions.
+    pub diffuse_ratio: f64,
 }
 
 impl Tracker {
     pub fn new(k: usize, p: IdParams) -> Tracker {
-        Tracker { p, globals: Vec::new(), slot_bind: vec![None; k], slot_hist: vec![Vec::new(); k], buf: vec![Vec::new(); k], buf_sec: vec![0.0; k], suspect: vec![None; k], relabels: Vec::new(), embeddings_computed: 0, embed_audio_sec: 0.0, version: 0 }
+        Tracker { p, globals: Vec::new(), slot_bind: vec![None; k], slot_hist: vec![Vec::new(); k], buf: vec![Vec::new(); k], buf_sec: vec![0.0; k], skip_sec: vec![0.0; k], dense_owed: vec![0; k], suspect: vec![None; k], relabels: Vec::new(), embeddings_computed: 0, embed_audio_sec: 0.0, version: 0, k, diffuse_ratio: 0.0 }
     }
 
     fn new_global(&mut self, dim_hint: usize) -> u32 {
@@ -151,7 +171,14 @@ impl Tracker {
         }
         let id = self.new_global(0);
         self.bind(slot, id, t);
+        self.rearm();
         id
+    }
+
+    /// A new slot or a new voice appeared: every slot does `DENSE_AFTER_NEW` dense checks before it may go sparse
+    /// again (a voice that left a mature slot for the new one is caught quickly).
+    fn rearm(&mut self) {
+        self.dense_owed.iter_mut().for_each(|x| *x = DENSE_AFTER_NEW);
     }
 
     fn bound_elsewhere(&self, id: u32, slot: usize) -> bool {
@@ -176,11 +203,22 @@ impl Tracker {
 
     /// Add clean speech of `slot`; returns embedding requests (slot, intervals) that are due.
     pub fn add_clean(&mut self, slot: usize, clean: &[(f64, f64)], force: bool) -> Option<Vec<(f64, f64)>> {
-        for &(a, b) in clean {
-            if b - a >= 0.25 {
-                self.buf[slot].push((a, b));
-                self.buf_sec[slot] += b - a;
+        let skip_to = self.p.emb_sparse_sec - self.p.emb_target_sec;
+        let sparse = self.p.enabled && self.sparse_ok(slot);
+        for &(mut a, b) in clean {
+            if b - a < 0.25 {
+                continue;
             }
+            if sparse && self.buf[slot].is_empty() && self.skip_sec[slot] < skip_to {
+                let skip = (b - a).min(skip_to - self.skip_sec[slot]);
+                self.skip_sec[slot] += skip;
+                a += skip;
+                if b - a < 0.25 {
+                    continue;
+                }
+            }
+            self.buf[slot].push((a, b));
+            self.buf_sec[slot] += b - a;
         }
         let due = self.buf_sec[slot] >= self.p.emb_target_sec || (force && self.buf_sec[slot] >= self.p.emb_min_sec);
         if !self.p.enabled || !due {
@@ -191,6 +229,7 @@ impl Tracker {
         }
         let mut iv = std::mem::take(&mut self.buf[slot]);
         self.buf_sec[slot] = 0.0;
+        self.skip_sec[slot] = 0.0;
         // Cap to the newest emb_max_sec seconds.
         let mut acc = 0.0;
         let mut keep = Vec::new();
@@ -207,6 +246,29 @@ impl Tracker {
         Some(keep)
     }
 
+    /// Clean speech between two embeddings of `slot` (adaptive cadence, 0.1.3). Dense (`emb_target_sec`)
+    /// unless every condition for calm holds: this slot's voice is mature, no slot has a suspect pending, the slot
+    /// has done its dense checks since the last new slot / new voice appeared, the stream still has a free slot, and
+    /// few frames are diffuse. Any of those failing re-arms the dense cadence at once (the next clean speech
+    /// triggers a check).
+    #[allow(dead_code)] // reporting / tests
+    pub fn target_sec(&self, slot: usize) -> f64 {
+        if self.sparse_ok(slot) { self.p.emb_sparse_sec } else { self.p.emb_target_sec }
+    }
+
+    pub fn sparse_ok(&self, slot: usize) -> bool {
+        let p = &self.p;
+        if p.emb_sparse_sec <= p.emb_target_sec || self.diffuse_ratio >= p.sparse_diffuse_max || self.suspect.iter().any(|s| s.is_some()) {
+            return false;
+        }
+        let gsec = |id: u32| self.globals[(self.resolve(id) - 1) as usize].emb_sec;
+        let Some(id) = self.slot_bind[slot] else { return false };
+        if gsec(id) < p.mature_sec {
+            return false;
+        }
+        self.dense_owed[slot] == 0 && self.slot_bind.iter().flatten().count() < self.k
+    }
+
     /// Decide on one embedding of `slot` covering `iv` (time order). Emits relabels on changes.
     /// `iv` is what was asked to be embedded (its start dates a change of voice); `sec` is the length of the audio that
     /// was actually embedded, and every decision weighs the embedding by it (0.1.2; up to 0.1.1 decisions used the
@@ -215,6 +277,7 @@ impl Tracker {
         let from = iv.first().map(|x| x.0).unwrap_or(0.0);
         self.embeddings_computed += 1;
         self.embed_audio_sec += sec;
+        self.dense_owed[slot] = self.dense_owed[slot].saturating_sub(1);
         let cur = match self.slot_bind[slot] {
             Some(id) => self.resolve(id),
             None => self.ensure_slot(slot, from),
@@ -270,6 +333,7 @@ impl Tracker {
                     _ => (self.new_global(e.len()), "new_voice_on_slot"),
                 };
                 self.bind(slot, new_id, sus.from);
+                self.rearm();
                 self.add_emb(new_id, &pooled, sus.weight + sec);
                 self.relabels.push(Relabel { slot, from_time: sus.from, old_speaker: cur, new_speaker: new_id, reason });
             }
@@ -337,6 +401,8 @@ impl Tracker {
         self.slot_hist.extend(std::iter::repeat(Vec::new()).take(n));
         self.buf.extend(std::iter::repeat(Vec::new()).take(n));
         self.buf_sec.extend(std::iter::repeat(0.0).take(n));
+        self.skip_sec.extend(std::iter::repeat(0.0).take(n));
+        self.dense_owed.extend(std::iter::repeat(0).take(n));
         self.suspect.extend(std::iter::repeat(None).take(n));
         base
     }
@@ -368,7 +434,19 @@ impl Tracker {
         if let Some(s) = &self.suspect[slot] {
             t = t.min(s.from);
         }
-        if let Some(&(a, _)) = self.buf[slot].first() {
+        // Only the newest emb_max_sec of the buffer is ever embedded (add_clean caps it), and the buffer only
+        // grows forward, so a rebinding from buffered speech can start no earlier than that window does.
+        let mut acc = 0.0;
+        let mut start = None;
+        for &(a, b) in self.buf[slot].iter().rev() {
+            if acc >= self.p.emb_max_sec {
+                break;
+            }
+            let take = (b - a).min(self.p.emb_max_sec - acc);
+            start = Some(b - take);
+            acc += take;
+        }
+        if let Some(a) = start {
             t = t.min(a);
         }
         t
@@ -387,5 +465,187 @@ impl Tracker {
 
     pub fn n_ids(&self) -> u32 {
         self.globals.len() as u32
+    }
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    //! Adaptive embedding cadence (0.1.3).
+    use super::*;
+
+    fn p() -> IdParams {
+        IdParams { t_same: 0.64, t_diff: 0.29, t_return: 0.58, t_merge: 0.78, emb_target_sec: 4.0, emb_min_sec: 1.5, emb_max_sec: 10.0, emb_sparse_sec: 48.0, mature_sec: 36.0, sparse_diffuse_max: 0.15, trust_sec: 8.0, enabled: true, merge: true }
+    }
+    fn voice(i: usize) -> Vec<f32> {
+        let mut e = vec![0.05f32; 16];
+        e[i] = 1.0;
+        let n = e.iter().map(|x| x * x).sum::<f32>().sqrt();
+        e.iter().map(|x| x / n).collect()
+    }
+    /// Feed `sec` seconds of clean speech of voice `v` on `slot` from `*t` in 1 s pieces, embedding whatever
+    /// becomes due. Returns the requests that were embedded.
+    fn speak(tr: &mut Tracker, slot: usize, v: usize, t: &mut f64, sec: f64) -> Vec<Vec<(f64, f64)>> {
+        tr.ensure_slot(slot, *t);
+        let mut reqs = Vec::new();
+        let end = *t + sec;
+        while *t < end - 1e-9 {
+            let b = (*t + 1.0).min(end);
+            if let Some(iv) = tr.add_clean(slot, &[(*t, b)], false) {
+                let used: f64 = iv.iter().map(|(a, b)| b - a).sum();
+                tr.observe(slot, &iv, &voice(v), used);
+                reqs.push(iv);
+            }
+            *t = b;
+        }
+        reqs
+    }
+
+    #[test]
+    fn mature_calm_slot_goes_sparse_and_each_check_stays_bounded() {
+        let mut tr = Tracker::new(8, p());
+        let mut t = 0.0;
+        speak(&mut tr, 0, 1, &mut t, 32.0);
+        assert_eq!(tr.target_sec(0), 4.0, "not mature yet (32 s embedded)");
+        speak(&mut tr, 0, 1, &mut t, 4.0);
+        assert_eq!(tr.target_sec(0), 48.0, "36 s embedded, calm");
+        let before = tr.embeddings_computed;
+        let reqs = speak(&mut tr, 0, 1, &mut t, 47.0);
+        assert!(reqs.is_empty() && tr.embeddings_computed == before, "no check before 48 s of new clean speech");
+        let reqs = speak(&mut tr, 0, 1, &mut t, 1.0);
+        assert_eq!(reqs.len(), 1);
+        let used: f64 = reqs[0].iter().map(|(a, b)| b - a).sum();
+        assert!((used - 4.0).abs() < 1e-9 && (reqs[0][0].0 - (t - 4.0)).abs() < 1e-9, "the drift check embeds the newest 4 s: {:?}", reqs[0]);
+        // 9 dense checks of 4 s, then one sparse check of 4 s; the 44 s skipped are not counted
+        assert!((tr.embed_audio_sec - 40.0).abs() < 1e-9, "embedded audio {}", tr.embed_audio_sec);
+        assert!((tr.globals[0].emb_sec - 40.0).abs() < 1e-9);
+        assert_eq!(tr.horizon(0), f64::INFINITY, "skipped speech pins nothing");
+    }
+
+    #[test]
+    fn sparse_off_keeps_the_dense_cadence() {
+        let mut q = p();
+        q.emb_sparse_sec = 0.0;
+        let mut tr = Tracker::new(8, q);
+        let mut t = 0.0;
+        speak(&mut tr, 0, 1, &mut t, 120.0);
+        assert_eq!(tr.embeddings_computed, 30);
+        assert_eq!(tr.target_sec(0), 4.0);
+    }
+
+    #[test]
+    fn a_suspect_rearms_the_dense_cadence_and_a_slip_is_still_caught() {
+        let mut tr = Tracker::new(8, p());
+        let mut t = 0.0;
+        speak(&mut tr, 0, 1, &mut t, 36.0);
+        assert_eq!(tr.target_sec(0), 48.0);
+        // the slot starts carrying voice 2: the next sparse check sees it, sets a suspect, cadence goes dense
+        speak(&mut tr, 0, 2, &mut t, 48.0);
+        assert!(tr.suspect[0].is_some());
+        let check = t - 4.0;
+        assert_eq!(tr.target_sec(0), 4.0, "suspect pending");
+        let n = tr.embeddings_computed;
+        speak(&mut tr, 0, 2, &mut t, 4.0);
+        assert_eq!(tr.embeddings_computed, n + 1, "confirmed after 4 s, not 48 s");
+        assert_eq!(tr.relabels.len(), 1);
+        assert_eq!(tr.relabels[0].reason, "new_voice_on_slot");
+        assert!((tr.relabels[0].from_time - check).abs() < 1e-9, "dated from the start of the checked window, {}", tr.relabels[0].from_time);
+    }
+
+    #[test]
+    fn a_suspect_on_any_slot_rearms_every_slot() {
+        let mut tr = Tracker::new(8, p());
+        let mut t = 0.0;
+        speak(&mut tr, 0, 1, &mut t, 40.0);
+        speak(&mut tr, 1, 2, &mut t, 40.0);
+        speak(&mut tr, 0, 1, &mut t, 8.0); // checks owed for slot 1's activation
+        assert_eq!((tr.target_sec(0), tr.target_sec(1)), (48.0, 48.0));
+        tr.observe(1, &[(t, t + 4.0)], &voice(3), 4.0);
+        assert!(tr.suspect[1].is_some());
+        assert_eq!(tr.target_sec(0), 4.0);
+    }
+
+    #[test]
+    fn a_new_slot_rearms_two_dense_checks_on_every_slot() {
+        let mut tr = Tracker::new(8, p());
+        let mut t = 0.0;
+        speak(&mut tr, 0, 1, &mut t, 40.0);
+        assert_eq!(tr.target_sec(0), 48.0);
+        speak(&mut tr, 3, 4, &mut t, 1.0); // slot 3 activates
+        assert_eq!(tr.target_sec(0), 4.0, "new slot active");
+        // a new slot that never says much (a spurious slot) must not pin every slot dense for the rest of the call
+        let n = tr.embeddings_computed;
+        speak(&mut tr, 0, 1, &mut t, 8.0);
+        assert_eq!(tr.embeddings_computed, n + 2, "two dense checks on slot 0");
+        assert_eq!(tr.target_sec(0), 48.0, "then sparse again although slot 3 is still young");
+        speak(&mut tr, 0, 1, &mut t, 47.0);
+        assert_eq!(tr.embeddings_computed, n + 2);
+    }
+
+    #[test]
+    fn a_confirmed_new_voice_rearms_every_slot() {
+        let mut tr = Tracker::new(8, p());
+        let mut t = 0.0;
+        speak(&mut tr, 0, 1, &mut t, 36.0);
+        speak(&mut tr, 1, 2, &mut t, 44.0);
+        speak(&mut tr, 0, 1, &mut t, 8.0); // slot 0 pays off the checks owed for slot 1's activation
+        assert_eq!((tr.target_sec(0), tr.target_sec(1)), (48.0, 48.0));
+        speak(&mut tr, 1, 3, &mut t, 52.0); // slot 1 slips to voice 3: suspect, confirm, new id
+        assert_eq!(tr.relabels.len(), 1);
+        assert_eq!(tr.target_sec(0), 4.0, "slot 0 re-checks after the new voice");
+    }
+
+    #[test]
+    fn all_slots_bound_rearms_dense_for_overflow_detection() {
+        let mut tr = Tracker::new(8, p());
+        let mut t = 0.0;
+        for s in 0..7 {
+            speak(&mut tr, s, s + 1, &mut t, 40.0);
+        }
+        speak(&mut tr, 0, 1, &mut t, 8.0);
+        assert_eq!(tr.target_sec(0), 48.0, "7 of 8 slots bound");
+        speak(&mut tr, 7, 8, &mut t, 40.0);
+        assert!((0..8).all(|s| tr.target_sec(s) == 4.0), "all 8 slots bound: dense everywhere");
+        // a diarizer restart retires the old slots: the fresh epoch's slots start dense (immature) anyway
+        let b = tr.add_slots(8, 0..8);
+        assert_eq!(b, 8);
+        speak(&mut tr, 8, 1, &mut t, 4.0);
+        assert_eq!(tr.relabels.last().unwrap().reason, "returning_voice", "a known voice on the new epoch is linked");
+        speak(&mut tr, 9, 12, &mut t, 4.0);
+        assert_eq!(tr.target_sec(9), 4.0, "an unknown voice on the new epoch starts dense");
+        assert_eq!(tr.target_sec(8), 4.0, "and keeps every slot dense until it is trusted");
+    }
+
+    #[test]
+    fn diffuse_frames_rearm_the_dense_cadence() {
+        let mut tr = Tracker::new(8, p());
+        let mut t = 0.0;
+        speak(&mut tr, 0, 1, &mut t, 40.0);
+        tr.diffuse_ratio = 0.14;
+        assert_eq!(tr.target_sec(0), 48.0);
+        tr.diffuse_ratio = 0.15;
+        assert_eq!(tr.target_sec(0), 4.0);
+        // mid-skip, a re-arm makes the very next 4 s of speech a check
+        tr.diffuse_ratio = 0.0;
+        let n = tr.embeddings_computed;
+        speak(&mut tr, 0, 1, &mut t, 20.0);
+        assert_eq!(tr.embeddings_computed, n);
+        tr.diffuse_ratio = 0.3;
+        let r = speak(&mut tr, 0, 1, &mut t, 4.0);
+        assert_eq!((r.len(), tr.embeddings_computed), (1, n + 1));
+    }
+
+    #[test]
+    fn horizon_is_the_start_of_the_window_that_will_be_embedded() {
+        let mut tr = Tracker::new(8, p());
+        let mut t = 0.0;
+        tr.diffuse_ratio = 0.5; // dense throughout
+        speak(&mut tr, 0, 1, &mut t, 36.0);
+        assert_eq!(tr.horizon(0), f64::INFINITY);
+        let t0 = t;
+        speak(&mut tr, 0, 1, &mut t, 3.0);
+        assert!((tr.horizon(0) - t0).abs() < 1e-9);
+        // one long piece of clean speech: only its newest 10 s will be embedded, so only they can rebind
+        tr.add_clean(0, &[(t, t + 30.0)], false).map(|iv| assert!((iv[0].0 - (t + 20.0)).abs() < 1e-9));
+        assert_eq!(tr.horizon(0), f64::INFINITY);
     }
 }

@@ -288,6 +288,7 @@ impl StreamProc {
                 }
             }
         }
+        self.ident.diffuse_ratio = self.diffuse_n as f64 / self.diffuse.len().max(1) as f64;
         let segs = self.seg.feed(frames);
         let segs = self.lift(segs);
         let out = self.accept(segs, embed, false);
@@ -675,7 +676,7 @@ mod tests {
     const SEG: SegParams = SegParams { onset: 0.6, offset: 0.561, pad_onset: 0.229, pad_offset: 0.2, min_on: 0.511, min_off: 0.6 };
 
     fn idp() -> IdParams {
-        IdParams { t_same: 0.64, t_diff: 0.29, t_return: 0.58, t_merge: 0.78, emb_target_sec: 4.0, emb_min_sec: 1.5, emb_max_sec: 10.0, trust_sec: 8.0, enabled: true, merge: true }
+        IdParams { t_same: 0.64, t_diff: 0.29, t_return: 0.58, t_merge: 0.78, emb_target_sec: 4.0, emb_min_sec: 1.5, emb_max_sec: 10.0, emb_sparse_sec: 48.0, mature_sec: 36.0, sparse_diffuse_max: 0.15, trust_sec: 8.0, enabled: true, merge: true }
     }
 
     /// frames: per 10 ms frame, (slot, prob) pairs; voice(t) = person speaking at t
@@ -921,5 +922,90 @@ mod tests {
             }
         }
         assert!(m.values().all(|s| s.speaker >= 1));
+    }
+}
+
+#[cfg(test)]
+mod cadence_engine_tests {
+    use super::*;
+    use crate::seg::SegParams;
+
+    const K: usize = 8;
+    const SPF: f64 = 0.01;
+    const SEG: SegParams = SegParams { onset: 0.6, offset: 0.561, pad_onset: 0.229, pad_offset: 0.2, min_on: 0.511, min_off: 0.6 };
+
+    fn run(sparse: f64, n_frames: usize, act: &dyn Fn(usize) -> Vec<(usize, f32)>, voice: &dyn Fn(f64) -> usize) -> StreamProc {
+        let ip = IdParams { t_same: 0.64, t_diff: 0.29, t_return: 0.58, t_merge: 0.78, emb_target_sec: 4.0, emb_min_sec: 1.5, emb_max_sec: 10.0, emb_sparse_sec: sparse, mature_sec: 36.0, sparse_diffuse_max: 0.15, trust_sec: 8.0, enabled: true, merge: true };
+        let mut p = StreamProc::new(K, SPF, 0.0, SEG, ip, AttribParams::default());
+        let mut embed = |iv: &[(f64, f64)]| -> Option<Embedded> {
+            let mut w = vec![0f32; 16];
+            for &(a, b) in iv {
+                let mut t = a;
+                while t < b {
+                    w[voice(t)] += 1.0;
+                    t += 0.05;
+                }
+            }
+            let m = w.iter().cloned().fold(0f32, f32::max);
+            if m == 0.0 { return None; }
+            let i = w.iter().position(|x| *x == m).unwrap();
+            let mut e = vec![0.05f32; 16];
+            e[i] = 1.0;
+            let n = e.iter().map(|x| x * x).sum::<f32>().sqrt();
+            Some(Embedded { vec: e.iter().map(|x| x / n).collect(), used: iv.to_vec() })
+        };
+        let mut f = 0;
+        while f < n_frames {
+            let g = (f + 104).min(n_frames);
+            let mut fr = vec![0f32; (g - f) * K];
+            for i in f..g {
+                for (s, pr) in act(i) {
+                    fr[(i - f) * K + s] = pr;
+                }
+            }
+            p.ingest(&fr, &mut embed);
+            f = g;
+        }
+        let mut e2 = embed;
+        p.finish(&mut e2);
+        p
+    }
+
+    /// Two people alternating on two slots for 10 minutes; at 400 s slot 0 silently starts carrying a third voice.
+    fn two_alternating(t: f64) -> Vec<(usize, f32)> {
+        let c = (t / 7.0) as usize;
+        if t % 7.0 > 5.5 { vec![] } else if c % 2 == 0 { vec![(0, 0.9)] } else { vec![(1, 0.85)] }
+    }
+    fn voices(t: f64) -> usize {
+        let c = (t / 7.0) as usize;
+        if c % 2 == 1 { 2 } else if t >= 400.0 { 3 } else { 1 }
+    }
+
+    #[test]
+    fn sparse_cadence_cuts_embeddings_and_still_catches_a_slot_slip() {
+        let act = |i: usize| two_alternating(i as f64 * SPF);
+        let dense = run(0.0, 60000, &act, &voices);
+        let sparse = run(48.0, 60000, &act, &voices);
+        let (nd, ns) = (dense.ident.embeddings_computed, sparse.ident.embeddings_computed);
+        assert!(ns * 2 < nd, "sparse {ns} vs dense {nd} embeddings");
+        assert!(sparse.ident.embed_audio_sec < dense.ident.embed_audio_sec * 0.5);
+        for p in [&dense, &sparse] {
+            let r: Vec<_> = p.ident.relabels.iter().filter(|r| r.slot == 0 && r.reason == "new_voice_on_slot").collect();
+            assert_eq!(r.len(), 1, "{:?}", p.ident.relabels);
+            assert!(r[0].from_time >= 390.0 && r[0].from_time < 470.0, "slip dated {}", r[0].from_time);
+        }
+        let dense_from = dense.ident.relabels[0].from_time;
+        let sparse_from = sparse.ident.relabels[0].from_time;
+        eprintln!("dense {nd} emb ({:.0} s), slip at {dense_from}; sparse {ns} emb ({:.0} s), slip at {sparse_from}", dense.ident.embed_audio_sec, sparse.ident.embed_audio_sec);
+    }
+
+    #[test]
+    fn diffuse_frames_keep_the_stream_dense() {
+        // one clear speaker plus a constant diffuse background frame pattern (40 % of frames with max 0.3)
+        let act = |i: usize| if i % 5 < 2 { vec![(0, 0.3)] } else { vec![(0, 0.95)] };
+        let p = run(48.0, 30000, &act, &|_| 1);
+        assert!(p.ident.diffuse_ratio >= 0.15);
+        let q = run(0.0, 30000, &act, &|_| 1);
+        assert_eq!(p.ident.embeddings_computed, q.ident.embeddings_computed, "diffuse stream must not go sparse");
     }
 }

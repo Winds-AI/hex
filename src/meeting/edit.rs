@@ -207,7 +207,7 @@ pub(super) fn delete_in(
         );
     }
     let warning = super::speakers::notes_warning(&directory, &manifest);
-    notes_file::refresh(&mut manifest, warning);
+    notes_file::refresh(&mut manifest, &directory, warning);
     write_manifest(&directory, &manifest).map_err(EditError::Failed)?;
     tracing::info!(meeting = manifest.id, removed, "deleted transcript lines");
     Ok(removed)

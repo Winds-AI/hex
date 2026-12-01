@@ -943,7 +943,7 @@ pub(super) fn retitle_export(manifest: &mut MeetingManifest, previous: &str, dir
             crate::app_settings::meeting_descriptive_filenames(),
         );
         let warning = super::speakers::notes_warning(directory, manifest);
-        super::notes_file::refresh(manifest, warning);
+        super::notes_file::refresh(manifest, directory, warning);
     }
 }
 

@@ -905,6 +905,8 @@ fn imported_meetings_render_speaker_consistently_across_export_query_chapters_an
         notes_error: None,
         notes_export_path: None,
         notes_export_sha256: None,
+        notes_export_pending: None,
+        notes_export_pending_path: None,
         notes_export_removed: false,
         live_transcription_error: None,
         export_path: None,

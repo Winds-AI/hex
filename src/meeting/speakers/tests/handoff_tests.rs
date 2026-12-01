@@ -148,7 +148,6 @@ fn record_call(directory: &Path, program: PathBuf) {
             program,
             args: Vec::new(),
             load: Some(serde_json::json!({"op": "load", "live": true, "after_call": false})),
-            people: Vec::new(),
             busy: None,
         },
     );

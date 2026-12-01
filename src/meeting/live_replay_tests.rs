@@ -206,8 +206,7 @@ fn meeting_live_replay() {
         let mut reader = hound::WavReader::open(source_dir.join("system.wav")).unwrap();
         let rate = reader.spec().sample_rate;
         reader.seek(rate * 5).unwrap();
-        let raw = reader
-            .samples::<f32>()
+        let raw = super::transcript::track_samples(&mut reader)
             .take(rate as usize * DICTATION_SECONDS)
             .map(Result::unwrap)
             .collect::<Vec<_>>();
@@ -259,6 +258,8 @@ fn meeting_live_replay() {
         export_sha256: None,
         notes_export_path: None,
         notes_export_sha256: None,
+        notes_export_pending: None,
+        notes_export_pending_path: None,
         notes_export_removed: false,
         audio_removed_at_ms: None,
         imported: false,
@@ -337,9 +338,7 @@ fn meeting_live_replay() {
             let rate = u64::from(track.rate);
             let due = now_ms.saturating_sub(track.offset_ms) * rate / 1_000;
             while track.sent + rate * PACKET_MS / 1_000 <= due {
-                let samples = track
-                    .reader
-                    .samples::<f32>()
+                let samples = super::transcript::track_samples(&mut track.reader)
                     .take((rate * PACKET_MS / 1_000) as usize)
                     .map(Result::unwrap)
                     .collect::<Vec<_>>();

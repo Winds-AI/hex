@@ -136,6 +136,11 @@ pub struct LiveFile {
     /// Audio heard up to here, and settled up to here (system clock).
     pub frontier_ms: u64,
     pub settled_until_ms: u64,
+    /// How far the current generation itself heard (system clock), not
+    /// counting a dead generation's bridge spans kept only for display.
+    /// `None` in files written before it: `frontier_ms` then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard_ms: Option<u64>,
     /// The number the next new voice gets.
     pub next_number: u32,
     pub restarts: u32,
@@ -151,7 +156,7 @@ pub struct LiveFile {
 }
 
 /// A live number's latest voice embedding (what remembered people are
-/// recognized by, `people::recognize`) and the worker's scores against them.
+/// recognized by, `people::recognize`).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct LiveVoice {
     pub speaker: u32,
@@ -159,8 +164,6 @@ pub struct LiveVoice {
     pub embedding_sec: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding: Option<Vec<f32>>,
-    #[serde(default)]
-    pub seeds: Vec<super::store::SeedScore>,
 }
 
 impl LiveFile {
@@ -317,7 +320,6 @@ pub(super) fn live_analysis(live: &LiveFile, entries: &[TranscriptEntry]) -> Ana
         lines,
         spans,
         embedding_model: None,
-        review: Vec::new(),
     }
 }
 
@@ -365,7 +367,7 @@ pub(super) fn previous_proposal(
         .collect();
     (!spans.is_empty()).then(|| LiveProposal {
         spans,
-        heard_until_ms: live.frontier_ms + live.shift_ms(),
+        heard_until_ms: live.heard_ms.unwrap_or(live.frontier_ms) + live.shift_ms(),
         next_number: shown.iter().max().map_or(1, |most| most + 1),
     })
 }
@@ -451,7 +453,6 @@ pub(super) fn previous_for(live: &LiveProposal, run: &Analysis) -> Analysis {
         lines: Vec::new(),
         spans,
         embedding_model: None,
-        review: Vec::new(),
     }
 }
 
@@ -739,7 +740,6 @@ impl Session {
             self.numbers.insert((index, voice), number);
         }
         // Each number's latest embedding, for seeds after a restart, and
-        // its scores against remembered people.
         let generation = &self.generations[index];
         for (voice, seen) in &generation.voices {
             let resolved = generation.track.voice(*voice);
@@ -749,27 +749,13 @@ impl Session {
             if let Some(embedding) = &seen.embedding {
                 self.embeddings.insert(*number, embedding.clone());
             }
-            let seeds: Vec<super::store::SeedScore> = seen
-                .seeds
-                .iter()
-                .filter(|(key, _)| key.starts_with(super::people::SEED_PREFIX))
-                .map(|(key, cosine)| super::store::SeedScore {
-                    key: key.clone(),
-                    cosine: *cosine,
-                })
-                .collect();
-            if seen.embedding.is_some() || !seeds.is_empty() {
-                let embedding = seen
-                    .embedding
-                    .clone()
-                    .or_else(|| self.embeddings.get(number).cloned());
+            if seen.embedding.is_some() {
                 self.people.insert(
                     *number,
                     LiveVoice {
                         speaker: *number,
                         embedding_sec: seen.embedding_sec,
-                        embedding,
-                        seeds,
+                        embedding: seen.embedding.clone(),
                     },
                 );
             }
@@ -849,6 +835,18 @@ impl Session {
             .collect()
     }
 
+    /// Seeds for the next `live_open`: a restart (any restart, even one
+    /// back at 0 because nothing settled yet) is seeded with the call's own
+    /// `speaker-N` voices, so a voice keeps its number; the first open has
+    /// none.
+    pub fn open_seeds(&self) -> Vec<Value> {
+        if self.restarts > 0 {
+            self.seeds()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// What readers see.
     pub fn file(&self, worker: Option<&str>, worker_sha256: Option<&str>) -> LiveFile {
         let mut spans = self.kept.clone();
@@ -867,6 +865,7 @@ impl Session {
                 });
             }
         }
+        let heard_ms = frontier_ms;
         // A dead generation's evidence the new one has not reached yet.
         spans.extend(
             self.bridge
@@ -901,6 +900,7 @@ impl Session {
             microphone_first_arrival_us: self.microphone_first_arrival_us,
             frontier_ms,
             settled_until_ms,
+            heard_ms: Some(heard_ms),
             next_number: self.next_number,
             restarts: self.restarts,
             spans,
@@ -1072,8 +1072,6 @@ pub(super) struct Launch {
     pub program: PathBuf,
     pub args: Vec<std::ffi::OsString>,
     pub load: Option<Value>,
-    /// Remembered people, scored against every live voice (seeds).
-    pub people: Vec<Value>,
     /// Stands in for dictation being busy (tests).
     pub busy: Option<Arc<AtomicBool>>,
 }
@@ -1128,7 +1126,6 @@ impl LiveSpeakers {
                 load: Some(super::engine::speaker_worker_load_live(
                     &diarizer, &embedder,
                 )),
-                people: super::people::seeds_here(),
                 busy: None,
             },
         ))
@@ -1254,14 +1251,10 @@ fn run(directory: &Path, launch: &Launch, receiver: &Receiver<Input>, dropped: &
                 None
             };
             if let Some(t0) = t0 {
-                // A restart is seeded with the call's own voices only, so
-                // remembered people never take a live number's seed slot
-                // (they are recognized from the stored embeddings anyway).
-                let seeds = if t0 > 0 {
-                    session.seeds()
-                } else {
-                    launch.people.clone()
-                };
+                // A restart is seeded with the call's own voices only
+                // (remembered people are recognized from the stored
+                // embeddings).
+                let seeds = session.open_seeds();
                 let seeds = (!seeds.is_empty()).then_some(Value::Array(seeds));
                 let (sender, result) = mpsc::channel();
                 let launch = launch.clone();

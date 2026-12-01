@@ -30,10 +30,19 @@ impl NotesFreshness {
 /// Notes `notes` against `voices`.
 pub fn notes_freshness(voices: &Voices, notes: &super::notes::MeetingNotes) -> NotesFreshness {
     match voices.notes_current(notes.generated_at_ms, notes.speakers_revision) {
+        Some(true) if people_changed(voices, notes) => NotesFreshness::Stale,
         Some(true) => NotesFreshness::Current,
         Some(false) => NotesFreshness::Stale,
         None => NotesFreshness::Unknown,
     }
+}
+
+/// Whether the remembered people changed (renamed, forgotten, learned or
+/// newly remembered) since `notes` read the speakers: the fingerprint is
+/// `None` for a meeting nobody is recognized in, so notes written before it
+/// was recorded stay current there.
+fn people_changed(voices: &Voices, notes: &super::notes::MeetingNotes) -> bool {
+    notes.people_sha256 != voices.people_sha256
 }
 
 impl Meeting {

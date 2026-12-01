@@ -1,10 +1,7 @@
 //! People remembered across meetings: a voice profile per person the user
 //! named and chose to remember, kept on this computer in [`FILE`].
 //!
-//! - Profiles go to the speaker engine as seeds (`options.seeds` of
-//!   `analyze` and `live_open`); the engine only scores each voice against
-//!   them and never changes its voices because of one.
-//! - A voice that clearly sounds like one remembered person reads as them
+//! - Profiles never go to the speaker engine: a voice that clearly sounds like one remembered person reads as them
 //!   (`remembered`); a likely one is offered as a suggestion. Both are
 //!   computed when a meeting is read, from the voice's stored embedding
 //!   against the profiles as they are now (never the scores the engine gave
@@ -22,7 +19,6 @@ use std::sync::Mutex;
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use super::projection::{Replay, Voices};
 use super::store::{PersonLink, SpeakerFile, Verdict};
@@ -31,9 +27,7 @@ use super::store::{PersonLink, SpeakerFile, Verdict};
 pub(crate) const FILE: &str = "people.json";
 /// The layout this Hex writes; a newer one is read-only.
 const VERSION: u32 = 1;
-/// Seed keys of remembered people (live restarts use `speaker-N`).
-pub(super) const SEED_PREFIX: &str = "person:";
-/// A profile is sent as a seed once it rests on this much speech.
+/// A profile is compared with a voice once it rests on this much speech.
 const SEED_MIN_SEC: f32 = 15.0;
 /// Recognition needs this much embedded speech on each side
 /// (`NAMING-RULES.md` section 4).
@@ -89,10 +83,35 @@ pub(super) fn everyone() -> Vec<PersonProfile> {
         .unwrap_or_default()
 }
 
-/// The seeds for the speaker engine Hex installs (its embedder).
-pub(super) fn seeds_here() -> Vec<Value> {
-    use crate::transcription::models::SPEAKER_EMBEDDER_ARTIFACT;
-    seeds(&everyone(), &SPEAKER_EMBEDDER_ARTIFACT.sha256)
+/// What of `people` could change how `file`'s speakers read: `None` when
+/// nobody is remembered or the meeting has no voice to recognize, otherwise
+/// SHA-256 of each person's id, name, embedder and embedding.
+pub(super) fn fingerprint(file: &SpeakerFile, people: &[PersonProfile]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if people.is_empty() || evidence_of(file).is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&PersonProfile> = people.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut hasher = Sha256::new();
+    for person in sorted {
+        for part in [&person.id, &person.name, &person.embedder_sha256] {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        hasher.update((person.embedding.len() as u64).to_le_bytes());
+        for value in &person.embedding {
+            hasher.update(value.to_le_bytes());
+        }
+        hasher.update([u8::from(person.total_sec >= PROFILE_MIN_SEC)]);
+    }
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
 }
 
 /// One remembered person.
@@ -164,6 +183,15 @@ impl People {
         {
             return people.clone();
         }
+        // Read and cached under the writer's lock, so a write landing
+        // between the stamp and the read can't leave an old list cached
+        // under the new file's stamp.
+        let _writer = WRITER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stamp = fs::metadata(&self.path)
+            .ok()
+            .map(|meta| (meta.modified().ok(), meta.len()));
         let people = self.read().map(|file| file.people).unwrap_or_default();
         if let Some((modified, len)) = stamp {
             *cache() = Some((self.path.clone(), modified, len, people.clone()));
@@ -215,6 +243,12 @@ impl People {
     pub fn rename(&self, id: &str, name: &str) -> Result<()> {
         let name = clean_name(name)?;
         self.update(|people| {
+            if people
+                .iter()
+                .any(|person| person.id != id && same_name(&person.name, &name))
+            {
+                return Err(eyre!("Hex already remembers someone called {name}"));
+            }
             let person = people
                 .iter_mut()
                 .find(|person| person.id == id)
@@ -267,7 +301,13 @@ impl People {
     /// and returns their id.
     pub fn learn(&self, who: Who<'_>, voice: &Learned, now_ms: u64) -> Result<String> {
         let embedding = unit(&voice.embedding).ok_or_else(|| eyre!("no usable voice embedding"))?;
-        let sec = voice.sec.clamp(0.0, LEARN_MAX_SEC);
+        // NaN survives `clamp` and would save `total_sec: null`, which no
+        // later read could parse (CE #4).
+        let sec = if voice.sec.is_finite() {
+            voice.sec.clamp(0.0, LEARN_MAX_SEC)
+        } else {
+            0.0
+        };
         self.update(|people| {
             let found = match who {
                 Who::Person(id) => Some(
@@ -337,17 +377,6 @@ pub(super) struct Learned {
     pub embedding: Vec<f32>,
     pub sec: f32,
     pub model: String,
-}
-
-/// The seeds for an engine whose embedder is `embedder`: every profile of
-/// that model resting on enough speech, keyed [`SEED_PREFIX`] + id.
-pub(super) fn seeds(people: &[PersonProfile], embedder: &str) -> Vec<Value> {
-    people
-        .iter()
-        .filter(|person| person.embedder_sha256 == embedder && person.total_sec >= SEED_MIN_SEC)
-        .filter(|person| unit(&person.embedding).is_some())
-        .map(|person| json!({"key": format!("{SEED_PREFIX}{}", person.id), "embedding": person.embedding}))
-        .collect()
 }
 
 /// What a run says about one of a meeting's voices: its embedding and the
@@ -427,7 +456,7 @@ pub(super) fn overlay(
         .collect();
     let mut found: Vec<(u32, Recognition)> = Vec::new();
     for row in voices.speakers() {
-        if row.name.is_some() || row.me {
+        if row.name.is_some() || row.me || row.cleared {
             continue;
         }
         let Some(voice) = evidence.get(&row.id) else {

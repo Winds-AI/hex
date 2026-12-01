@@ -65,24 +65,23 @@ fn file(lines: &[Line], speakers: &[(u32, MeetingSource)], ops: Vec<Op>) -> Spea
                 .collect(),
             spans: Vec::new(),
             embedding_model: None,
-            review: Vec::new(),
         }),
         corrections: ops
             .into_iter()
             .map(|op| Correction {
+                id: 0,
                 at_ms: 0,
                 op,
                 heard: Vec::new(),
                 against: None,
-                legacy: false,
                 raised: Vec::new(),
             })
             .collect(),
         ..SpeakerFile::default()
     };
     // Each correction vouches for what it was made over, as one made in the
-    // pane does (`store::upgrade` records it for a hand-built file).
-    super::super::store::upgrade(&mut file);
+    // pane does (`store::vouch_by_analysis` records it for a hand-built file).
+    super::super::store::vouch_by_analysis(&mut file);
     file
 }
 

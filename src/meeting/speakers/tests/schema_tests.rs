@@ -1,7 +1,6 @@
 //! Schema 4: immutable generations with the authoritative pointer, the
-//! provenance of corrections and questions, "keep what I confirmed", and
-//! the migration from versions 1 to 3 (every confirmed fact and the whole
-//! Undo history kept, provenance marked legacy, newer files read-only).
+//! provenance of corrections and questions, "keep what I confirmed", older
+//! development formats not read, and newer files read-only.
 
 use super::super::corrections::Fix;
 use super::super::store::{self, GENERATIONS_KEPT, Loaded, Op, QuestionKind, SCHEMA_VERSION};
@@ -43,82 +42,46 @@ fn stored(meeting: &Meeting) -> store::SpeakerFile {
     }
 }
 
-/// A file speakers-core-3 wrote: an analysis, a name with its evidence, a
-/// line given to a new speaker, a question answered no and one still open.
-const VERSION_3: &str = r#"{"schema_version":3,"revision":6,"next_speaker":4,"exported_revision":6,
-"analysis":{"engine":"sortformer","transcript_sha256":"abc","finished_at_ms":1,
- "speakers":[{"id":1,"source":"system","speech_ms":18000},{"id":2,"source":"system","speech_ms":9000}],
- "lines":[{"source":"system","start_ms":0,"end_ms":9000,"text":"%L0%","decision":{"state":"speaker","speaker":1},"scores":[{"speaker":1,"share":1.0}]},
-          {"source":"system","start_ms":10000,"end_ms":19000,"text":"%L1%","decision":{"state":"speaker","speaker":2},"scores":[{"speaker":2,"share":1.0}]},
-          {"source":"system","start_ms":20000,"end_ms":29000,"text":"%L2%","decision":{"state":"speaker","speaker":1},"scores":[{"speaker":1,"share":1.0}]}],
- "spans":[{"source":"system","start_ms":0,"end_ms":9000,"speaker":1},{"source":"system","start_ms":10000,"end_ms":19000,"speaker":2},{"source":"system","start_ms":20000,"end_ms":29000,"speaker":1}]},
-"job":{"state":"complete","at_ms":1},
-"corrections":[
- {"at_ms":2,"op":"name","speaker":1,"name":"Alice","heard":[{"speaker":1,"stretches":[{"source":"system","start_ms":0,"end_ms":9000},{"source":"system","start_ms":20000,"end_ms":29000}]}]},
- {"at_ms":3,"op":"assign","lines":[{"source":"system","start_ms":10000,"end_ms":19000,"text":"%L1%"}],"speaker":3,"created":true,"words":["line 1"]},
- {"at_ms":4,"op":"answer","question":1,"yes":false}],
-"questions":[{"id":1,"speaker":1,"stretches":[{"source":"system","start_ms":10000,"end_ms":19000}]},
-             {"id":2,"speaker":1,"stretches":[{"source":"system","start_ms":20000,"end_ms":29000}]}],
-"next_question":3}"#;
-
-fn version_3(entries: &[TranscriptEntry]) -> String {
-    let mut text = VERSION_3.to_string();
-    for (index, entry) in entries.iter().enumerate() {
-        text = text.replace(&format!("%L{index}%"), &store::LineRef::of(entry).text);
-    }
-    text
-}
-
+/// Versions 1-3 were internal development formats that never shipped: such
+/// a file is not read, not guessed at and not overwritten, like a damaged
+/// one.
 #[test]
-fn a_version_3_file_reads_as_version_4_with_every_fact_and_undo_kept() {
-    let entries = lines(3);
+fn a_file_from_before_version_4_is_left_as_it_is_and_never_read() {
+    let entries = lines(2);
     let meeting = Meeting::new(&entries);
-    std::fs::write(meeting.directory.join(store::FILE), version_3(&entries)).unwrap();
-    let file = stored(&meeting);
-    assert_eq!(file.corrections.len(), 3, "every correction kept");
-    assert!(
-        file.corrections
-            .iter()
-            .all(|c| c.legacy && c.against.is_none())
-    );
-    assert!(
-        file.questions
-            .iter()
-            .all(|q| q.legacy && q.generation.is_none())
-    );
-    assert!(file.generations.is_empty() && file.current.is_none());
-    assert_eq!(
-        file.corrections[0].heard[0].stretches.len(),
-        2,
-        "the evidence a name carried is kept as it was"
-    );
-    assert_eq!(meeting.labels(), ["Alice", "Speaker 3", "Alice"]);
-    // Question 2 is still open, question 1 was answered.
-    let (_, voices) = meeting.read();
-    assert_eq!(
-        voices.review.iter().map(|q| q.question).collect::<Vec<_>>(),
-        [2]
-    );
-    // The first write stores version 4, with the legacy marks.
-    meeting
-        .fix(Fix::Rename {
-            speaker: 3,
-            name: "Bo".into(),
-            remember: false,
-        })
-        .unwrap();
-    let written: serde_json::Value =
-        serde_json::from_slice(&meeting.file_bytes(store::FILE)).unwrap();
-    assert_eq!(written["schema_version"], SCHEMA_VERSION);
-    assert_eq!(written["corrections"][0]["legacy"], true);
-    assert!(written["corrections"][3].get("legacy").is_none());
-    assert_eq!(meeting.labels(), ["Alice", "Bo", "Alice"]);
-    // The whole Undo history still works, back past the migration.
-    for _ in 0..4 {
-        meeting.fix(Fix::Undo).unwrap();
+    for version in 1..SCHEMA_VERSION {
+        let old = format!(
+            r#"{{"schema_version":{version},"revision":2,"next_speaker":2,
+"analysis":{{"engine":"sortformer","transcript_sha256":"abc","finished_at_ms":1,
+ "speakers":[{{"id":1,"source":"system","speech_ms":9000}}],"lines":[]}},
+"corrections":[{{"at_ms":2,"op":"name","speaker":1,"name":"Alice"}}]}}"#
+        );
+        std::fs::write(meeting.directory.join(store::FILE), &old).unwrap();
+        let Loaded::Unreadable(why) = store::load(&meeting.directory) else {
+            panic!("version {version} should not be read");
+        };
+        assert!(why.contains(&format!("format {version}")), "{why}");
+        assert_eq!(meeting.labels(), ["Them", "Them"], "no name from it");
+        assert!(matches!(
+            meeting.read().1.state,
+            super::super::projection::State::Ignored(_)
+        ));
+        assert!(
+            meeting
+                .fix(Fix::Rename {
+                    speaker: 1,
+                    name: "Bo".into(),
+                    remember: false,
+                })
+                .is_err()
+        );
+        meeting.analyze(&mut hearing(&[1, 2]));
+        assert_eq!(
+            meeting.file_bytes(store::FILE),
+            old.as_bytes(),
+            "version {version} never overwritten"
+        );
     }
-    assert_eq!(meeting.labels(), ["Speaker 1", "Speaker 2", "Speaker 1"]);
-    assert!(meeting.fix(Fix::Undo).is_err());
 }
 
 #[test]
@@ -188,7 +151,6 @@ fn every_run_is_an_immutable_generation_and_facts_say_what_they_saw() {
     assert_eq!(question.generation.as_deref(), Some(now.as_str()));
     assert_eq!(question.kind, QuestionKind::Voice);
     assert!(question.voice.is_some_and(|voice| voice.voice == 9));
-    assert!(!question.legacy);
     // Only the latest few are kept.
     for _ in 0..GENERATIONS_KEPT + 2 {
         meeting.analyze(&mut hearing(&[1, 2, 1]));

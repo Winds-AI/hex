@@ -63,11 +63,11 @@ pub fn preview(
             lines,
             spans: Vec::new(),
             embedding_model: None,
-            review: Vec::new(),
         }),
         corrections: names
             .iter()
             .map(|(speaker, name)| Correction {
+                id: 0,
                 at_ms: 0,
                 op: Op::Name {
                     speaker: *speaker,
@@ -75,7 +75,6 @@ pub fn preview(
                 },
                 heard: Vec::new(),
                 against: None,
-                legacy: false,
                 raised: Vec::new(),
             })
             .collect(),
@@ -83,7 +82,7 @@ pub fn preview(
     };
     // Each name vouches for the lines its voice was heard in, as a name
     // given in the pane would.
-    super::store::upgrade(&mut file);
+    super::store::vouch_by_analysis(&mut file);
     project(&Loaded::Ready(file), entries, imported)
 }
 

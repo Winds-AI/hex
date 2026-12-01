@@ -70,7 +70,7 @@ const EOF_GRACE_MS: u64 = 1500;
 
 const PROFILE_SHA: &str = "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5";
 const PROFILE_NAME: &str = "3dspeaker_speech_campplus_sv_en_voxceleb_16k";
-const PROFILE_PARAMS: IdParams = IdParams { t_same: 0.64, t_diff: 0.29, t_return: 0.58, t_merge: 0.78, emb_target_sec: 4.0, emb_min_sec: 1.5, emb_max_sec: 10.0, trust_sec: 8.0, enabled: true, merge: true };
+const PROFILE_PARAMS: IdParams = IdParams { t_same: 0.64, t_diff: 0.29, t_return: 0.58, t_merge: 0.78, emb_target_sec: 4.0, emb_min_sec: 1.5, emb_max_sec: 10.0, emb_sparse_sec: 48.0, mature_sec: 36.0, sparse_diffuse_max: 0.15, trust_sec: 8.0, enabled: true, merge: true };
 
 /// Tuned on AMI dev + VoxConverse dev (report.md section 3). Overridable per job/track via options.segmentation.
 pub const SEG_DEFAULT: SegParams = SegParams { onset: 0.6, offset: 0.561, pad_onset: 0.229, pad_offset: 0.2, min_on: 0.511, min_off: 0.6 };
@@ -183,7 +183,7 @@ struct Models {
     emb: Option<Mutex<Embedder>>,
     emb_sha: Option<String>,
     emb_dim: usize,
-    diar_sha: String,
+    diar_sha: Option<String>,
     k: usize,
     spf: f64,
     device: &'static str,
@@ -294,13 +294,15 @@ pub fn id_profile(sha: Option<&str>) -> (IdParams, &'static str) {
 fn parse_id(v: Option<&Value>, have_emb: bool, sha: Option<&str>) -> Result<IdParams, String> {
     let mut p = id_profile(sha).0;
     if let Some(o) = obj(v, "options.identity")? {
-        allow(o, "options.identity", &["enabled", "merge", "t_same", "t_diff", "t_return", "t_merge", "embed_target_sec", "embed_min_sec", "trust_sec", "restart_on_overflow", "overflow_ratio", "overflow_window_sec", "min_epoch_sec"])?;
+        allow(o, "options.identity", &["enabled", "merge", "t_same", "t_diff", "t_return", "t_merge", "embed_target_sec", "embed_min_sec", "embed_sparse_sec", "trust_sec", "restart_on_overflow", "overflow_ratio", "overflow_window_sec", "min_epoch_sec"])?;
         if let Some(x) = num(o, "t_same", -1.0, 1.0)? { p.t_same = x as f32 }
         if let Some(x) = num(o, "t_diff", -1.0, 1.0)? { p.t_diff = x as f32 }
         if let Some(x) = num(o, "t_return", -1.0, 1.0)? { p.t_return = x as f32 }
         if let Some(x) = num(o, "t_merge", -1.0, 1.0)? { p.t_merge = x as f32 }
         if let Some(x) = num(o, "embed_target_sec", 0.5, 30.0)? { p.emb_target_sec = x }
         if let Some(x) = num(o, "embed_min_sec", 0.3, 30.0)? { p.emb_min_sec = x }
+        // 0 (or anything <= embed_target_sec) keeps the dense cadence everywhere (behaviour up to 0.1.2).
+        if let Some(x) = num(o, "embed_sparse_sec", 0.0, 600.0)? { p.emb_sparse_sec = x }
         if let Some(x) = num(o, "trust_sec", 0.0, 3600.0)? { p.trust_sec = x }
         if let Some(x) = boolean(o, "enabled")? { p.enabled = x }
         if let Some(x) = boolean(o, "merge")? { p.merge = x }
@@ -442,7 +444,7 @@ fn f32_json(x: f32) -> Value {
 fn settings_json(sp: &SegParams, ip: &IdParams, ap: &AttribParams, ov: &engine::OverflowParams, n_seeds: usize) -> Value {
     json!({"segmentation": {"onset": f32_json(sp.onset), "offset": f32_json(sp.offset), "pad_onset": sp.pad_onset, "pad_offset": sp.pad_offset, "min_duration_on": sp.min_on, "min_duration_off": sp.min_off},
            "identity": {"enabled": ip.enabled, "merge": ip.merge, "t_same": f32_json(ip.t_same), "t_diff": f32_json(ip.t_diff), "t_return": f32_json(ip.t_return), "t_merge": f32_json(ip.t_merge),
-                        "embed_target_sec": ip.emb_target_sec, "embed_min_sec": ip.emb_min_sec, "trust_sec": ip.trust_sec,
+                        "embed_target_sec": ip.emb_target_sec, "embed_min_sec": ip.emb_min_sec, "embed_sparse_sec": ip.emb_sparse_sec, "trust_sec": ip.trust_sec,
                         "restart_on_overflow": ov.enabled, "overflow_ratio": ov.ratio, "overflow_window_sec": ov.window_sec, "min_epoch_sec": ov.min_epoch_sec},
            "attribution": {"speech_floor": f32_json(ap.speech_floor), "min_activity": f32_json(ap.min_activity), "min_margin": f32_json(ap.min_margin)},
            "seeds": n_seeds})
@@ -2096,10 +2098,31 @@ fn handle_load(v: &Value, id: &Value, out: &Out, shared: &Arc<Shared>, live: &Ha
     // just verify). Retained analyses keep working for attribute/release, but nothing new runs until a load succeeds.
     *shared.models.lock().unwrap() = None;
     let fail = |code: &str, msg: String| out.error(id, code, msg, json!({"loaded": false}));
-    let Some(dv) = v.get("diarizer") else { return fail("bad_request", "load needs diarizer {path, sha256}".into()) };
-    let (dpath, dsha, dhash_ms) = match check_model(dv, "diarizer", &shared.exiting) {
-        Ok(x) => x,
-        Err((c, m)) => return fail(&c, m),
+    let flags = (boolean(v, "after_call"), boolean(v, "live"));
+    let (want_after, want_live) = match flags {
+        (Ok(a), Ok(l)) => (a.unwrap_or(true), l.unwrap_or(true)),
+        (Err(e), _) | (_, Err(e)) => return fail("bad_request", e),
+    };
+    let has_emb = v.get("embedder").map_or(false, |e| !e.is_null());
+    // Embedder-only load (0.1.3): after_call and live both false with an embedder loads only the embedder (no
+    // diarizer hash, no GPU init); `embed` works, `analyze` / `live_open` answer not_loaded. A diarizer given with
+    // it is neither hashed nor loaded (the loaded event reports diarizer: null).
+    let want_diar = want_after || want_live;
+    if !want_diar && !has_emb {
+        return fail("bad_request", "nothing to load (after_call and live both false and no embedder)".into());
+    }
+    let mut timings = json!({});
+    let diar_checked = if want_diar {
+        let Some(dv) = v.get("diarizer").filter(|x| !x.is_null()) else { return fail("bad_request", "load needs diarizer {path, sha256}".into()) };
+        match check_model(dv, "diarizer", &shared.exiting) {
+            Ok((p, sha, ms)) => {
+                timings["diarizer_hash_ms"] = json!(ms);
+                Some((p, sha))
+            }
+            Err((c, m)) => return fail(&c, m),
+        }
+    } else {
+        None
     };
     let emb_checked = match v.get("embedder") {
         Some(e) if !e.is_null() => match check_model(e, "embedder", &shared.exiting) {
@@ -2116,21 +2139,13 @@ fn handle_load(v: &Value, id: &Value, out: &Out, shared: &Arc<Shared>, live: &Ha
         ("auto", true) | ("gpu", true) => 0,
         (d, _) => return fail("bad_request", format!("unknown device {d:?} (auto|cpu|gpu)")),
     };
-    let flags = (boolean(v, "after_call"), boolean(v, "live"));
-    let (want_after, want_live) = match flags {
-        (Ok(a), Ok(l)) => (a.unwrap_or(true), l.unwrap_or(true)),
-        (Err(e), _) | (_, Err(e)) => return fail("bad_request", e),
-    };
     let preset_after = v.get("after_call_preset").and_then(|x| x.as_str()).unwrap_or("v3-offline").to_string();
     let preset_live = v.get("live_preset").and_then(|x| x.as_str()).unwrap_or("v3-streaming").to_string();
-    if !want_after && !want_live {
-        return fail("bad_request", "nothing to load (after_call and live both false)".into());
-    }
     let threads = match num(v, "embed_threads", 1.0, 8.0) {
         Ok(x) => x.unwrap_or(1.0) as i32,
         Err(e) => return fail("bad_request", e),
     };
-    let mut timings = json!({"diarizer_hash_ms": dhash_ms});
+    let dpath = diar_checked.as_ref().map(|x| x.0.clone()).unwrap_or_default();
     let t = Instant::now();
     let after = if want_after {
         match DiarModel::load(&dpath, gpu, &preset_after) {
@@ -2140,7 +2155,9 @@ fn handle_load(v: &Value, id: &Value, out: &Out, shared: &Arc<Shared>, live: &Ha
     } else {
         None
     };
-    timings["after_call_load_ms"] = json!(t.elapsed().as_millis() as u64);
+    if want_after {
+        timings["after_call_load_ms"] = json!(t.elapsed().as_millis() as u64);
+    }
     let t = Instant::now();
     let livem = if want_live {
         match DiarModel::load(&dpath, gpu, &preset_live) {
@@ -2150,11 +2167,12 @@ fn handle_load(v: &Value, id: &Value, out: &Out, shared: &Arc<Shared>, live: &Ha
     } else {
         None
     };
-    timings["live_load_ms"] = json!(t.elapsed().as_millis() as u64);
-    let (k, spf) = {
-        let m = after.as_ref().or(livem.as_ref()).unwrap();
-        (m.num_speakers, m.sec_per_frame)
-    };
+    if want_live {
+        timings["live_load_ms"] = json!(t.elapsed().as_millis() as u64);
+    }
+    // Embedder-only: no slots and no frame clock (nothing that needs them can run: analyze and live_open check
+    // for their diarizer first).
+    let (k, spf) = after.as_ref().or(livem.as_ref()).map_or((0, 0.0), |m| (m.num_speakers, m.sec_per_frame));
     let mut emb_info = Value::Null;
     let mut emb_dim = 0;
     let (emb, emb_sha) = match emb_checked {
@@ -2175,10 +2193,15 @@ fn handle_load(v: &Value, id: &Value, out: &Out, shared: &Arc<Shared>, live: &Ha
         }
         None => (None, None),
     };
-    let dev = if gpu >= 0 { "metal" } else { "cpu" };
-    *shared.models.lock().unwrap() = Some(Arc::new(Models { after, live: livem, emb, emb_sha, emb_dim, diar_sha: dsha.clone(), k, spf, device: dev }));
+    let dev = if gpu >= 0 && want_diar { "metal" } else { "cpu" };
+    let dsha = diar_checked.map(|x| x.1);
+    let diar_info = match &dsha {
+        Some(sha) => json!({"sha256": sha, "num_slots": k, "frame_sec": (spf * 1e6).round() / 1e6, "after_call_preset": if want_after {json!(preset_after)} else {Value::Null}, "live_preset": if want_live {json!(preset_live)} else {Value::Null}}),
+        None => Value::Null,
+    };
+    *shared.models.lock().unwrap() = Some(Arc::new(Models { after, live: livem, emb, emb_sha, emb_dim, diar_sha: dsha, k, spf, device: dev }));
     out.send(json!({"event": "loaded", "id": id, "loaded": true, "device": dev,
-        "diarizer": {"sha256": dsha, "num_slots": k, "frame_sec": (spf * 1e6).round() / 1e6, "after_call_preset": if want_after {json!(preset_after)} else {Value::Null}, "live_preset": if want_live {json!(preset_live)} else {Value::Null}},
+        "diarizer": diar_info,
         "embedder": emb_info, "timings": timings, "resources": rusage()}));
 }
 
@@ -2311,4 +2334,73 @@ mod tests {
         let (used, audio) = ring_audio(&ring, base, sr, &[(6.0, 7.0), (14.0, 15.0)]);
         assert_eq!((used.len(), audio.len()), (2, 200));
     }
+
+    fn test_shared() -> Arc<Shared> {
+        Arc::new(Shared { models: Mutex::new(None), jobs: Mutex::new(HashMap::new()), done: Mutex::new(HashMap::new()), jobs_pending: AtomicUsize::new(0), exiting: Arc::new(AtomicBool::new(false)), aborting: Mutex::new(HashMap::new()), paused: AtomicBool::new(false) })
+    }
+    const CAMPP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx");
+    const CAMPP_SHA: &str = "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5";
+
+    #[test]
+    fn embedder_only_load_embeds_and_refuses_diarizer_work() {
+        if !std::path::Path::new(CAMPP).exists() {
+            eprintln!("skipped: {CAMPP} missing (./install-models.sh)");
+            return;
+        }
+        let (o, shared, live) = (test_out(), test_shared(), HashMap::new());
+        // nothing at all to load
+        handle_load(&json!({"op": "load", "id": 1, "after_call": false, "live": false}), &json!(1), &o, &shared, &live);
+        assert!(shared.models.lock().unwrap().is_none());
+        // a diarizer is still required whenever a diarizer mode is asked for (default flags: both on)
+        handle_load(&json!({"op": "load", "id": 2, "embedder": {"path": CAMPP, "sha256": CAMPP_SHA}}), &json!(2), &o, &shared, &live);
+        assert!(shared.models.lock().unwrap().is_none());
+        let t = Instant::now();
+        handle_load(&json!({"op": "load", "id": 3, "after_call": false, "live": false, "diarizer": null, "embedder": {"path": CAMPP, "sha256": CAMPP_SHA}, "embed_threads": 2}), &json!(3), &o, &shared, &live);
+        let load_ms = t.elapsed().as_millis();
+        let m = shared.models.lock().unwrap().clone().expect("embedder-only load");
+        assert!(m.after.is_none() && m.live.is_none() && m.emb.is_some() && m.diar_sha.is_none() && m.k == 0 && m.device == "cpu");
+        // embed from a wav (2 s tone + noise, 16 kHz)
+        let dir = std::env::temp_dir().join(format!("hexspk-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("t.wav");
+        {
+            let n = 32000u32;
+            let mut b: Vec<u8> = Vec::new();
+            b.extend(b"RIFF"); b.extend((36 + n * 2).to_le_bytes()); b.extend(b"WAVEfmt ");
+            b.extend(16u32.to_le_bytes()); b.extend(1u16.to_le_bytes()); b.extend(1u16.to_le_bytes());
+            b.extend(16000u32.to_le_bytes()); b.extend(32000u32.to_le_bytes()); b.extend(2u16.to_le_bytes()); b.extend(16u16.to_le_bytes());
+            b.extend(b"data"); b.extend((n * 2).to_le_bytes());
+            let mut x = 12345u32;
+            for i in 0..n {
+                x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                let v = (3000.0 * (i as f32 * 0.07).sin() + ((x >> 16) as f32 / 65536.0 - 0.5) * 2000.0) as i16;
+                b.extend(v.to_le_bytes());
+            }
+            std::fs::write(&wav, b).unwrap();
+        }
+        let t = Instant::now();
+        handle_embed(&json!({"op": "embed", "id": 4, "source": {"wav": wav.to_str().unwrap()}, "spans": [{"start": 0.0, "end": 2.0}]}), &json!(4), &o, &shared, &live);
+        let embed_ms = t.elapsed().as_millis();
+        // live_open: refused cleanly
+        let mut live2 = HashMap::new();
+        handle_live_open(&json!({"op": "live_open", "id": 5, "track": "mic", "sample_rate": 16000}), &json!(5), &o, &shared, &mut live2);
+        assert!(live2.is_empty());
+        // analyze: the job ends with not_loaded, never touching k / spf
+        let entry = Arc::new(JobEntry { cancel: AtomicBool::new(false), gen: new_gen(), admitted: AtomicBool::new(true) });
+        run_analyze(&Job { req: json!({"op": "analyze", "id": 6, "job": "a", "source": {"wav": wav.to_str().unwrap()}}), entry: entry.clone() }, m.clone(), &o, &shared);
+        let _ = std::fs::remove_dir_all(&dir);
+        let ev = drain(&o);
+        let by_id = |i: i64| ev.iter().find(|e| e["id"] == json!(i)).cloned().unwrap_or(Value::Null);
+        assert_eq!((by_id(1)["code"].as_str(), by_id(2)["code"].as_str()), (Some("bad_request"), Some("bad_request")), "{ev:?}");
+        let l = by_id(3);
+        assert_eq!(l["event"], "loaded", "{l}");
+        assert!(l["diarizer"].is_null() && l["device"] == "cpu" && l["embedder"]["dim"].as_u64() > Some(0) && l["timings"].get("after_call_load_ms").is_none(), "{l}");
+        let e = by_id(4);
+        assert_eq!(e["event"], "embeddings", "{e}");
+        assert_eq!(by_id(5)["code"], "not_loaded", "{ev:?}");
+        let a = by_id(6);
+        assert_eq!((a["event"].as_str(), a["code"].as_str()), (Some("error"), Some("not_loaded")), "{a}");
+        eprintln!("embedder-only load {load_ms} ms, first embed {embed_ms} ms");
+    }
+
 }

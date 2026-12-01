@@ -280,7 +280,7 @@ impl Feature {
                 "Hold the middle mouse button for half a second to start a hands-free dictation and long-press again to finish; the dictation shortcut can finish it too, and a long press finishes a hands-free dictation the shortcut started. Clicks still reach the app, and Escape cancels a hands-free dictation and stays out of the app (macOS)"
             }
             Self::MeetingSpeakers => {
-                "After a meeting is transcribed, tell the other side's voices apart on this computer with the Sortformer speaker model (140 MB, downloaded when the lab is turned on) and label their lines Speaker 1, Speaker 2, and so on, numbered by first line; rename them per meeting. The microphone stays You. Up to four voices; two similar voices can merge into one"
+                "Tell the other side's voices apart on this computer, live during a meeting and again after it, with the local Nemotron-3 speaker model and CAM++ voice embeddings, and label their lines Speaker 1, Speaker 2, and so on, numbered by first line; rename them per meeting. The microphone stays You. Turn on People to have Hex remember a voice you name and suggest that name in later meetings; voice memory stays on this computer. Two similar voices can merge into one"
             }
         }
     }

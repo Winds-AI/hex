@@ -98,6 +98,13 @@ pub struct MeetingNotes {
     /// before Hex recorded it have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speakers_revision: Option<u64>,
+    /// The remembered people (`people::fingerprint`) the notes' speakers
+    /// were read with: renaming, forgetting or learning a person afterwards
+    /// changes who a voice reads as, so the notes show as out of date.
+    /// `None` when nobody was recognized, or for notes written before Hex
+    /// recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub people_sha256: Option<String>,
 }
 
 impl MeetingNotes {
@@ -425,6 +432,7 @@ impl MeetingNotes {
             transcript_chars: summary.transcript_chars,
             written_by: summary.notes.written_by,
             speakers_revision: None,
+            people_sha256: None,
         }
     }
 }
@@ -865,6 +873,7 @@ fn update_markdown_file(
 /// Separate notes file is on (both in Meetings › Settings › Export).
 fn apply_notes_to_export(
     manifest: &mut MeetingManifest,
+    directory: &Path,
     previous_title: &str,
     title: &str,
     descriptive_filenames: bool,
@@ -882,7 +891,7 @@ fn apply_notes_to_export(
         &block,
     )?;
     super::export_name::rename_to_title(manifest, title, descriptive_filenames);
-    super::notes_file::write_after_notes(manifest, separate_notes);
+    super::notes_file::write_after_notes(manifest, directory, separate_notes);
     Ok(())
 }
 
@@ -1125,11 +1134,13 @@ fn summarize_with(
             // notes: a correction afterwards shows them as out of date
             // instead of silently contradicting them.
             notes.speakers_revision = Some(voices.revision);
+            notes.people_sha256 = voices.people_sha256.clone();
             manifest.notes = Some(notes);
             manifest.notes_error = None;
             let title = display_title(&manifest);
             if let Err(error) = apply_notes_to_export(
                 &mut manifest,
+                directory,
                 &previous_title,
                 &title,
                 crate::app_settings::meeting_descriptive_filenames(),
@@ -1961,6 +1972,7 @@ mod tests {
         changed.notes = Some(meeting_notes());
         apply_notes_to_export(
             &mut changed,
+            &folder,
             "Zoom call — 2:30 PM",
             "Launch plan review",
             true,
@@ -1988,6 +2000,7 @@ mod tests {
         unchanged.notes = Some(meeting_notes());
         apply_notes_to_export(
             &mut unchanged,
+            &folder,
             "Zoom call — 2:30 PM",
             "Launch plan review",
             false,

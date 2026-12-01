@@ -31,8 +31,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::super::{MeetingSource, TranscriptEntry};
 use super::projection::Replay;
 use super::store::{
-    Analysis, Decision, LineRef, Question, QuestionKind, SpeakerFile, StoredSpan, Stretch,
-    VoiceRef, Voiceprint, Vouch,
+    Analysis, Decision, LineRef, PersonLink, Question, QuestionKind, SpeakerFile, StoredSpan,
+    Stretch, VoiceRef, Voiceprint, Vouch,
 };
 
 /// A new voice is an unconfirmed old one's when they share at least this
@@ -511,7 +511,6 @@ pub(super) fn reconcile(
                 kind: QuestionKind::Voice,
                 generation: generation.map(str::to_string),
                 voice: engine_voice.get(voice).copied(),
-                legacy: false,
                 stretches: stretches.clone(),
             });
             next_question += 1;
@@ -557,7 +556,6 @@ pub(super) fn reconcile(
             kind: QuestionKind::Unheard,
             generation: generation.map(str::to_string),
             voice: None,
-            legacy: false,
             stretches: unheard,
         });
         next_question += 1;
@@ -617,7 +615,6 @@ pub(super) fn reconcile(
     for span in &mut analysis.spans {
         span.speaker = id(span.speaker);
     }
-    analysis.review.clear();
     let highest = analysis
         .speakers
         .iter()
@@ -630,6 +627,70 @@ pub(super) fn reconcile(
         questions: raised,
         next_question,
     }
+}
+
+/// `file.people` after a rerun's `analysis` replaced the file's: a verdict
+/// stays with the voice it was about. A voice the rerun did not give the
+/// same number (too little shared speech for `reconcile` to call it the
+/// same voice) is followed by shared time to the new voice that holds most
+/// of its speech; a verdict whose voice shares no speech with any new voice
+/// is dropped. A speaker the user confirmed something about keeps its number
+/// whatever the run hears, so its verdicts stay as they are.
+pub(super) fn carry_people(file: &SpeakerFile, analysis: &Analysis) -> Vec<PersonLink> {
+    let Some(old) = file.analysis.as_ref() else {
+        return file.people.clone();
+    };
+    let replay = Replay::of(file);
+    let heard: BTreeSet<u32> = analysis.speakers.iter().map(|speaker| speaker.id).collect();
+    let old_spans = spans_by_speaker(old);
+    let new_spans: Vec<(u32, Vec<Stretch>)> = spans_by_speaker(analysis)
+        .into_iter()
+        .map(|(id, spans)| (id, coalesce(spans)))
+        .collect();
+    let mut carried: Vec<PersonLink> = Vec::new();
+    for link in &file.people {
+        let mut link = link.clone();
+        let moved = !heard.contains(&link.speaker)
+            && !replay.confirmed(replay.root(link.speaker))
+            && old_spans.contains_key(&link.speaker);
+        if moved {
+            let was = coalesce(old_spans[&link.speaker].clone());
+            let was_total = total(&was);
+            let mut overlaps: Vec<(u64, u64, u32)> = new_spans
+                .iter()
+                .map(|(id, spans)| (shared(spans, &was), total(spans), *id))
+                .filter(|(ms, _, _)| *ms > 0)
+                .collect();
+            overlaps.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)));
+            let Some(&(best_ms, new_total, now)) = overlaps.first() else {
+                continue;
+            };
+            let second_ms = overlaps.get(1).map_or(0, |&(ms, _, _)| ms);
+            // Require meaningful, unambiguous overlap (>=0.5 s, >=25% of the
+            // old voice's speech, >=50% of the new voice's speech, and at least
+            // 2x any runner-up) so a split, tie, or stray millisecond of
+            // crosstalk never transfers a verdict to a different voice.
+            if best_ms < 500
+                || best_ms * 4 < was_total
+                || best_ms * 2 < new_total
+                || best_ms < second_ms.saturating_mul(2)
+            {
+                continue;
+            }
+            // That voice already has a verdict on this person: it stands.
+            if file
+                .people
+                .iter()
+                .any(|other| other.speaker == now && other.person == link.person)
+            {
+                continue;
+            }
+            link.speaker = now;
+        }
+        carried.retain(|kept| !(kept.speaker == link.speaker && kept.person == link.person));
+        carried.push(link);
+    }
+    carried
 }
 
 /// "Is this voice <speaker>?" about `stretches` of the current analysis,
@@ -676,7 +737,6 @@ pub(super) fn ask_about(
         kind: QuestionKind::Voice,
         generation: file.current.clone(),
         voice,
-        legacy: false,
         stretches,
     })
 }
@@ -711,7 +771,7 @@ pub(super) fn intersect(a: &[Stretch], b: &[Stretch]) -> Vec<Stretch> {
 fn spans_by_speaker(analysis: &Analysis) -> BTreeMap<u32, Vec<Stretch>> {
     let mut by: BTreeMap<u32, Vec<Stretch>> = BTreeMap::new();
     if analysis.spans.is_empty() {
-        // A version 1 file kept no spans: its decided lines stand in.
+        // An analysis that kept no spans (a preview): its decided lines stand in.
         for line in &analysis.lines {
             if let Decision::Speaker { speaker } = line.decision {
                 by.entry(speaker)

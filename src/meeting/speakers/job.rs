@@ -442,7 +442,6 @@ pub(super) fn analysis_of(
             lines: heard.lines,
             spans: heard.spans,
             embedding_model,
-            review: Vec::new(),
         },
         generation,
     }
@@ -561,6 +560,8 @@ pub(super) fn merge_result_after(
         }
         _ => super::identity::reconcile(file, analysis, entries, Some(&generation.id)),
     };
+    // Verdicts on remembered people follow their voice to its new number.
+    file.people = super::identity::carry_people(file, &reconciled.analysis);
     file.next_speaker = file.next_speaker.max(reconciled.next_speaker);
     file.next_question = file.next_question.max(reconciled.next_question);
     file.questions.extend(reconciled.questions);

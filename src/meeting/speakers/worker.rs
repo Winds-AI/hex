@@ -394,6 +394,10 @@ pub(super) struct Worker {
     /// The pause or resume handed over and not yet acknowledged, so a
     /// refusal is known for which it was even when it echoes no `id`.
     control: Option<&'static str>,
+    /// The `id` of the last request a job waits on, so a refusal of a
+    /// request with no answer due (a cancel, a release, a stale one) is not
+    /// taken for the job's own.
+    asked: Option<String>,
     /// SHA-256 of the program that was started, recorded with each run.
     pub program_sha256: Option<String>,
     pub name: Option<String>,
@@ -487,6 +491,7 @@ impl Worker {
             protocol: PROTOCOL,
             protocol_minor: None,
             control: None,
+            asked: None,
             program_sha256: None,
             name: None,
             embedding_model: None,
@@ -525,6 +530,7 @@ impl Worker {
     /// [`Self::send`], also giving up at once when `gate` is stopped and
     /// pausing the worker while dictation is busy during the wait.
     pub fn send_gated(&mut self, request: &Value, gate: Option<&Gate>) -> Result<()> {
+        self.asked = request.get("id").and_then(Value::as_str).map(str::to_owned);
         let mut line = serde_json::to_vec(request)?;
         line.push(b'\n');
         let mut waited = Duration::ZERO;
@@ -613,6 +619,18 @@ impl Worker {
                 Ok(Incoming::Event(Event::Error {
                     rejected: true, id, ..
                 })) if self.control_refused(id.as_ref().and_then(Value::as_str)) => {}
+                Ok(Incoming::Event(Event::Error {
+                    rejected: true,
+                    terminal: false,
+                    id,
+                    code,
+                    message,
+                    ..
+                })) if !self.refuses_asked(id.as_ref().and_then(Value::as_str)) => {
+                    // Refused with no effect, and not the request the job
+                    // waits on: the run goes on.
+                    tracing::warn!(code, message, "the speaker worker refused a request");
+                }
                 Ok(Incoming::Event(Event::JobsPaused | Event::JobsResumed)) => {
                     self.control = None;
                 }
@@ -712,20 +730,15 @@ impl Worker {
         }
     }
 
-    /// Analyzes one WAV file as job `job`, scoring its voices against
-    /// `seeds` (protocol 3 `{key, embedding}`, of the loaded embedder).
+    /// Analyzes one WAV file as job `job`.
     pub fn analyze(
         &mut self,
         job: &str,
         track: &Path,
-        seeds: &[Value],
         gate: &Gate,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<TrackAnalysis, Stop> {
-        let mut options = json!({"progress_interval_sec": 1.0});
-        if let Some(embedder) = self.embedding_model.as_ref().filter(|_| !seeds.is_empty()) {
-            options["seeds"] = json!({"embedder_sha256": embedder, "voices": seeds});
-        }
+        let options = json!({"progress_interval_sec": 1.0});
         self.send_gated(
             &json!({
                 "op": "analyze",
@@ -736,11 +749,12 @@ impl Worker {
             }),
             Some(gate),
         )?;
-        let mut queued_as = None;
+        let mut queued_as: Option<String> = None;
         loop {
             let event = match self.next(gate, self.silence) {
                 Err(Stop::Cancelled) => {
-                    self.cancel(job, gate);
+                    let queued = queued_as.clone();
+                    self.cancel_as(job, queued.as_deref());
                     return Err(Stop::Cancelled);
                 }
                 other => other?,
@@ -910,7 +924,14 @@ impl Worker {
                         results,
                         generation: answered,
                     } => {
-                        // Evidence about another analysis never votes.
+                        // Evidence about another analysis never votes, and
+                        // on protocol 3 an answer must say which it is about.
+                        if self.protocol == PROTOCOL_3 && generation.is_some() && answered.is_none()
+                        {
+                            return Err(Stop::Failed(eyre!(
+                                "the speaker worker answered who said what without its analysis"
+                            )));
+                        }
                         if let (Some(asked), Some(answered)) = (generation, &answered)
                             && asked != answered
                         {
@@ -973,7 +994,8 @@ impl Worker {
             loop {
                 let event = match self.next(gate, self.silence) {
                     Err(Stop::Cancelled) => {
-                        self.cancel(&name, gate);
+                        let queued = queued_as.clone();
+                        self.cancel_as(&name, queued.as_deref());
                         return Err(Stop::Cancelled);
                     }
                     other => other?,
@@ -985,6 +1007,15 @@ impl Worker {
                         generation,
                         model_sha256,
                     } => {
+                        // Protocol 3 says whose job and which embedder: an
+                        // answer that does not is not trusted.
+                        if self.protocol == PROTOCOL_3
+                            && (generation.is_none() || model_sha256.is_none())
+                        {
+                            return Err(Stop::Failed(eyre!(
+                                "the speaker worker embedded without its generation or model"
+                            )));
+                        }
                         if let (Some(queued), Some(answered)) = (&queued_as, &generation)
                             && queued != answered
                         {
@@ -1035,8 +1066,9 @@ impl Worker {
     }
 
     /// Asks the worker to cancel `job` and waits briefly for it to say so;
-    /// the group is killed on drop either way.
-    fn cancel(&mut self, job: &str, _gate: &Gate) {
+    /// the group is killed on drop either way. Only that job's terminal ends
+    /// the wait (its protocol 3 `generation`, when known), never another's.
+    fn cancel_as(&mut self, job: &str, generation: Option<&str>) {
         if self.send(&json!({"op": "cancel", "job": job})).is_err() {
             return;
         }
@@ -1045,12 +1077,29 @@ impl Worker {
         // then, and its terminal is on the way or already here).
         let until = Instant::now() + CANCEL_GRACE;
         while Instant::now() < until {
+            let ours = |answered: &Option<String>| match (generation, answered) {
+                (Some(asked), Some(answered)) => asked == answered,
+                _ => true,
+            };
             match self.take(POLL) {
+                Ok(Incoming::Event(Event::Cancelled { job: ended }))
+                    if ended.as_deref().is_none_or(|ended| ended == job) =>
+                {
+                    return;
+                }
                 Ok(Incoming::Event(
-                    Event::Cancelled { .. } | Event::Result { .. } | Event::Embeddings { .. },
-                ))
-                | Ok(Incoming::Eof | Incoming::Bad(_))
-                | Err(RecvTimeoutError::Disconnected) => return,
+                    Event::Result {
+                        generation: answered,
+                        ..
+                    }
+                    | Event::Embeddings {
+                        generation: answered,
+                        ..
+                    },
+                )) if ours(&answered) => return,
+                Ok(Incoming::Eof | Incoming::Bad(_)) | Err(RecvTimeoutError::Disconnected) => {
+                    return;
+                }
                 Ok(Incoming::Event(Event::Error {
                     terminal: true,
                     job: Some(ended),
@@ -1295,6 +1344,11 @@ impl Worker {
     /// pause leaves the jobs running and a refused resume leaves them
     /// paused; either is asked again at the next poll. True when `id` was
     /// one of Hex's controls.
+    /// Whether a refusal echoing `id` is of the request the job waits on.
+    fn refuses_asked(&self, id: Option<&str>) -> bool {
+        matches!((id, self.asked.as_deref()), (Some(id), Some(asked)) if id == asked)
+    }
+
     fn control_refused(&mut self, id: Option<&str>) -> bool {
         let Some(control) = self.control else {
             return false;
@@ -1402,8 +1456,6 @@ pub struct WorkerEngine {
     program: PathBuf,
     args: Vec<OsString>,
     load: Option<Value>,
-    /// Remembered people, for a protocol 3 worker to score voices against.
-    seeds: Vec<Value>,
     worker: Option<Worker>,
     jobs: u32,
     #[cfg(test)]
@@ -1416,18 +1468,11 @@ impl WorkerEngine {
             program,
             args,
             load,
-            seeds: Vec::new(),
             worker: None,
             jobs: 0,
             #[cfg(test)]
             silence: None,
         }
-    }
-
-    /// Scores every track's voices against `seeds` (people::seeds).
-    pub fn with_seeds(mut self, seeds: Vec<Value>) -> Self {
-        self.seeds = seeds;
-        self
     }
 
     fn worker(&mut self, gate: &Gate) -> Result<&mut Worker, Stop> {
@@ -1465,26 +1510,6 @@ impl SpeakerEngine for WorkerEngine {
         gate: &Gate,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<TrackAnalysis> {
-        match self.analyze_once(track, lines, gate, progress) {
-            // Seeds the worker refuses (protocol 3.1 admission): run without.
-            Err(error) if !self.seeds.is_empty() && error.to_string().contains("bad_request") => {
-                tracing::warn!(%error, "the speaker worker refused the remembered people; running without them");
-                self.seeds.clear();
-                self.analyze_once(track, lines, gate, progress)
-            }
-            other => other,
-        }
-    }
-}
-
-impl WorkerEngine {
-    fn analyze_once(
-        &mut self,
-        track: &Path,
-        lines: &[(u64, u64)],
-        gate: &Gate,
-        progress: &mut dyn FnMut(Progress),
-    ) -> Result<TrackAnalysis> {
         gate.check()?;
         self.jobs += 1;
         let job = format!("track-{}", self.jobs);
@@ -1502,14 +1527,8 @@ impl WorkerEngine {
                 .collect()
             })
             .unwrap_or_default();
-        let seeds = self.seeds.clone();
         let result = self.worker(gate).and_then(|worker| {
-            let seeds = if worker.protocol() == PROTOCOL_3 {
-                seeds.as_slice()
-            } else {
-                &[]
-            };
-            let mut analysis = worker.analyze(&job, track, seeds, gate, progress)?;
+            let mut analysis = worker.analyze(&job, track, gate, progress)?;
             if worker.protocol() == PROTOCOL_3
                 && let Some(model) = &analysis.extra.model
                 && let Some((field, _)) = asked

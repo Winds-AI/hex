@@ -91,12 +91,12 @@ pub(super) fn tracked(manifest: &MeetingManifest) -> Option<PathBuf> {
 /// Writes or refreshes the meeting's notes file after its notes are applied.
 /// `create` is the caller's Separate notes file switch: only a first
 /// notes file is gated, while an already tracked one follows later notes.
-pub(super) fn write_after_notes(manifest: &mut MeetingManifest, create: bool) {
+pub(super) fn write_after_notes(manifest: &mut MeetingManifest, directory: &Path, create: bool) {
     let Some(transcript) = manifest.export_path.clone().filter(|path| path.exists()) else {
         return;
     };
     // Notes just written from the speakers as they are: current.
-    if let Err(error) = update(manifest, &transcript, create, None) {
+    if let Err(error) = update(manifest, directory, &transcript, create, None) {
         tracing::warn!(
             %error,
             meeting = manifest.id,
@@ -111,8 +111,8 @@ pub(super) fn write_after_notes(manifest: &mut MeetingManifest, create: bool) {
 /// `warning`: what to say when who said what changed after the notes were
 /// written (`speakers::notes_warning`), so the file says it like every
 /// other reader.
-pub(super) fn refresh(manifest: &mut MeetingManifest, warning: Option<&str>) {
-    if let Err(error) = try_refresh(manifest, warning) {
+pub(super) fn refresh(manifest: &mut MeetingManifest, directory: &Path, warning: Option<&str>) {
+    if let Err(error) = try_refresh(manifest, directory, warning) {
         tracing::warn!(
             %error,
             meeting = manifest.id,
@@ -124,22 +124,42 @@ pub(super) fn refresh(manifest: &mut MeetingManifest, warning: Option<&str>) {
 /// `refresh`, saying when the notes file could not be written, so a caller
 /// that tracks whether the export is current (the speakers' export) keeps it
 /// out of date and retries.
-pub(super) fn try_refresh(manifest: &mut MeetingManifest, warning: Option<&str>) -> Result<()> {
+pub(super) fn try_refresh(
+    manifest: &mut MeetingManifest,
+    directory: &Path,
+    warning: Option<&str>,
+) -> Result<()> {
     let Some(transcript) = manifest.export_path.clone().filter(|path| path.exists()) else {
         return Ok(());
     };
-    if manifest.notes_export_path.is_none() {
+    if manifest.notes_export_path.is_none() && manifest.notes_export_pending_path.is_none() {
         return Ok(());
     }
-    update(manifest, &transcript, false, warning)
+    update(manifest, directory, &transcript, false, warning)
 }
 
+/// `directory`: the meeting's own folder, where the manifest is journalled
+/// before the notes file is replaced (`notes_export_pending`).
 fn update(
     manifest: &mut MeetingManifest,
+    directory: &Path,
     transcript: &Path,
     create: bool,
     warning: Option<&str>,
 ) -> Result<()> {
+    // A crash during the very first notes write leaves `notes_export_path`
+    // unset while the journal holds the path and checksum. Recover that exact
+    // path before choosing a filename so we never orphan it or create a copy.
+    if manifest.notes_export_path.is_none()
+        && let Some(pending_path) = manifest.notes_export_pending_path.clone()
+    {
+        if pending_path.exists() {
+            recover(manifest, &pending_path);
+        } else {
+            manifest.notes_export_pending = None;
+            manifest.notes_export_pending_path = None;
+        }
+    }
     let path = match manifest.notes_export_path.clone() {
         Some(path) if path.exists() => path,
         Some(path) => {
@@ -152,6 +172,8 @@ fn update(
             );
             manifest.notes_export_path = None;
             manifest.notes_export_sha256 = None;
+            manifest.notes_export_pending = None;
+            manifest.notes_export_pending_path = None;
             manifest.notes_export_removed = true;
             return Ok(());
         }
@@ -166,6 +188,7 @@ fn update(
         None => return Ok(()),
     };
     if path.exists() {
+        recover(manifest, &path);
         let unchanged = manifest
             .notes_export_sha256
             .as_deref()
@@ -184,10 +207,45 @@ fn update(
         manifest.notes_export_path = Some(path);
         return Ok(());
     }
+    // Journalled first: a crash between the replace and the manifest's
+    // checksum is recognised as Hex's own copy next time (`recover`)
+    // instead of freezing the file as an external edit or orphaning a first write.
+    let checksum = super::text_sha256(markdown.as_bytes());
+    manifest.notes_export_pending = Some(checksum.clone());
+    manifest.notes_export_pending_path = Some(path.clone());
+    if let Err(error) = super::write_manifest(directory, manifest) {
+        manifest.notes_export_pending = None;
+        manifest.notes_export_pending_path = None;
+        return Err(error);
+    }
     write_atomically(&path, &markdown)?;
     manifest.notes_export_path = Some(path);
-    manifest.notes_export_sha256 = Some(super::text_sha256(markdown.as_bytes()));
+    manifest.notes_export_sha256 = Some(checksum);
+    manifest.notes_export_pending = None;
+    manifest.notes_export_pending_path = None;
     Ok(())
+}
+
+/// After a crash between replacing the notes file and recording its
+/// checksum: when the file is the copy the journal names, that checksum (and
+/// path, for a first write) is recorded now. Either way the journal is
+/// settled (a file that is neither copy is the user's).
+fn recover(manifest: &mut MeetingManifest, path: &Path) {
+    let pending = manifest.notes_export_pending.take();
+    let _pending_path = manifest.notes_export_pending_path.take();
+    let Some(pending) = pending else {
+        return;
+    };
+    if super::file_sha256(path).as_deref() == Some(pending.as_str()) {
+        tracing::info!(
+            meeting = manifest.id,
+            "recognised the notes file Hex wrote before a crash"
+        );
+        if manifest.notes_export_path.is_none() {
+            manifest.notes_export_path = Some(path.to_path_buf());
+        }
+        manifest.notes_export_sha256 = Some(pending);
+    }
 }
 
 /// `<base>.notes.md`, or the first free `<base> (2).notes.md`, … when a file
@@ -367,6 +425,21 @@ mod tests {
         folder
     }
 
+    /// The `.md` files in the folder (the journalled manifest lives there too).
+    fn markdown_files(folder: &Path) -> usize {
+        fs::read_dir(folder)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "md")
+            })
+            .count()
+    }
+
     fn manifest(export: PathBuf) -> MeetingManifest {
         serde_json::from_value(serde_json::json!({
             "schema_version": 1,
@@ -436,7 +509,7 @@ mod tests {
         let numbered = folder.join(format!("{stem} (2).transcript.md"));
         fs::write(&numbered, "# Old title\n").unwrap();
         let mut manifest = manifest(numbered);
-        write_after_notes(&mut manifest, true);
+        write_after_notes(&mut manifest, &folder, true);
         assert_eq!(
             manifest.notes_export_path,
             Some(folder.join(format!("{stem} (2).notes.md")))
@@ -459,7 +532,7 @@ mod tests {
         fs::write(&transcript, "# Old title\n").unwrap();
         let mut manifest = manifest(transcript.clone());
 
-        write_after_notes(&mut manifest, true);
+        write_after_notes(&mut manifest, &folder, true);
 
         let notes = manifest.notes_export_path.clone().expect("notes path");
         assert_eq!(notes, folder.join("2026-10-15 1418 Design sync.notes.md"));
@@ -488,7 +561,7 @@ mod tests {
         let marked = folder.join("2026-10-15 1500 Plan [draft]_v2.transcript.md");
         fs::write(&marked, "# Old title\n").unwrap();
         let mut marked_manifest = self::manifest(marked);
-        write_after_notes(&mut marked_manifest, true);
+        write_after_notes(&mut marked_manifest, &folder, true);
         let marked_notes = marked_manifest.notes_export_path.clone().unwrap();
         let marked_written = fs::read_to_string(marked_notes).unwrap();
         assert!(
@@ -509,7 +582,7 @@ mod tests {
         fs::write(&taken, "someone else's file\n").unwrap();
         let mut manifest = manifest(transcript);
 
-        write_after_notes(&mut manifest, true);
+        write_after_notes(&mut manifest, &folder, true);
 
         let notes = manifest.notes_export_path.clone().expect("notes path");
         assert_eq!(
@@ -519,7 +592,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&taken).unwrap(), "someone else's file\n");
 
         // A second write tracks the numbered file instead of adding another.
-        write_after_notes(&mut manifest, true);
+        write_after_notes(&mut manifest, &folder, true);
         assert_eq!(manifest.notes_export_path, Some(notes.clone()));
         let notes_files = fs::read_dir(&folder)
             .unwrap()
@@ -537,15 +610,15 @@ mod tests {
         let transcript = folder.join("2026-10-15 1418 Design sync.transcript.md");
         fs::write(&transcript, "# Old title\n").unwrap();
         let mut manifest = manifest(transcript);
-        write_after_notes(&mut manifest, true);
+        write_after_notes(&mut manifest, &folder, true);
         let notes = manifest.notes_export_path.clone().unwrap();
         fs::write(&notes, "# My own notes\n").unwrap();
 
         manifest.notes.as_mut().unwrap().summary = "A newer summary.".into();
-        write_after_notes(&mut manifest, true);
+        write_after_notes(&mut manifest, &folder, true);
 
         assert_eq!(fs::read_to_string(&notes).unwrap(), "# My own notes\n");
-        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+        assert_eq!(markdown_files(&folder), 2);
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -555,7 +628,7 @@ mod tests {
         let transcript = folder.join("2026-10-15 1418 Design sync.transcript.md");
         fs::write(&transcript, "# Old title\n").unwrap();
         let mut manifest = manifest(transcript);
-        write_after_notes(&mut manifest, true);
+        write_after_notes(&mut manifest, &folder, true);
         let notes = manifest.notes_export_path.clone().unwrap();
         fs::remove_file(&notes).unwrap();
 
@@ -569,12 +642,12 @@ mod tests {
 
         // Regenerating notes with the lab on does not write it back.
         manifest.notes.as_mut().unwrap().summary = "A newer summary.".into();
-        write_after_notes(&mut manifest, true);
+        write_after_notes(&mut manifest, &folder, true);
         assert!(!notes.exists());
         assert_eq!(manifest.notes_export_path, None);
         assert_eq!(manifest.notes_export_sha256, None);
         assert!(manifest.notes_export_removed);
-        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(markdown_files(&folder), 1);
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -607,11 +680,11 @@ mod tests {
         let transcript = folder.join("2026-10-15 1418 Design sync.transcript.md");
         fs::write(&transcript, "# Old title\n").unwrap();
         let mut manifest = manifest(transcript);
-        write_after_notes(&mut manifest, true);
+        write_after_notes(&mut manifest, &folder, true);
         let notes = manifest.notes_export_path.clone().unwrap();
 
         manifest.notes.as_mut().unwrap().summary = "A newer summary.".into();
-        write_after_notes(&mut manifest, false);
+        write_after_notes(&mut manifest, &folder, false);
 
         let written = fs::read_to_string(&notes).unwrap();
         assert!(written.contains("A newer summary."));
@@ -619,7 +692,57 @@ mod tests {
             manifest.notes_export_sha256,
             Some(text_sha256(written.as_bytes()))
         );
-        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+        assert_eq!(markdown_files(&folder), 2);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A crash between replacing the notes file and recording its checksum
+    /// leaves the journal: the next write recognises the file as Hex's own
+    /// copy and keeps following later notes, instead of freezing it.
+    #[test]
+    fn a_crash_after_the_notes_file_replace_does_not_freeze_it() {
+        let folder = folder("crash");
+        let transcript = folder.join("2026-10-15 1418 Design sync.transcript.md");
+        fs::write(&transcript, "# Old title\n").unwrap();
+        let mut manifest = manifest(transcript);
+        write_after_notes(&mut manifest, &folder, true);
+        let notes = manifest.notes_export_path.clone().unwrap();
+        assert_eq!(manifest.notes_export_pending, None);
+        let before = manifest.clone();
+
+        // The crash: the journal reached the manifest and the new file
+        // replaced the old, but the new checksum was never recorded.
+        manifest.notes.as_mut().unwrap().summary = "A newer summary.".into();
+        let markdown = render(&manifest, &manifest.export_path.clone().unwrap(), None);
+        let mut crashed = before.clone();
+        crashed.notes_export_pending = Some(text_sha256(markdown.as_bytes()));
+        fs::write(&notes, &markdown).unwrap();
+        assert_ne!(
+            crashed.notes_export_sha256,
+            super::super::file_sha256(&notes)
+        );
+
+        crashed.notes.as_mut().unwrap().summary = "The newest summary.".into();
+        write_after_notes(&mut crashed, &folder, true);
+        assert!(
+            fs::read_to_string(&notes)
+                .unwrap()
+                .contains("The newest summary."),
+            "Hex's own copy still follows later notes"
+        );
+        assert_eq!(crashed.notes_export_pending, None);
+        assert_eq!(
+            crashed.notes_export_sha256,
+            super::super::file_sha256(&notes)
+        );
+
+        // A file that is neither copy is the user's: kept, journal settled.
+        let mut edited = before;
+        edited.notes_export_pending = Some("not-this-file".into());
+        fs::write(&notes, "# My own notes\n").unwrap();
+        write_after_notes(&mut edited, &folder, true);
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "# My own notes\n");
+        assert_eq!(edited.notes_export_pending, None);
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -629,12 +752,12 @@ mod tests {
         let transcript = folder.join("2026-10-15 1418 Old title.transcript.md");
         fs::write(&transcript, "# Old title\n").unwrap();
         let mut manifest = manifest(transcript.clone());
-        write_after_notes(&mut manifest, true);
+        write_after_notes(&mut manifest, &folder, true);
         let notes = manifest.notes_export_path.clone().unwrap();
 
         manifest.title = "Arcade planning".into();
         let renamed = rename_to_title(&mut manifest, "Arcade planning", true).expect("renamed");
-        refresh(&mut manifest, None);
+        refresh(&mut manifest, &folder, None);
 
         assert_eq!(
             renamed,
@@ -709,7 +832,7 @@ mod tests {
         fs::write(&transcript, "# Old title\n").unwrap();
         let mut manifest = manifest(transcript);
 
-        write_after_notes(&mut manifest, true);
+        write_after_notes(&mut manifest, &folder, true);
 
         assert_eq!(
             manifest.notes_export_path,

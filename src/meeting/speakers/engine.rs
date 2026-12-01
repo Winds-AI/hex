@@ -237,6 +237,22 @@ pub fn speaker_worker_load(diarizer: &Path, embedder: &Path) -> serde_json::Valu
     })
 }
 
+/// The `load` request for embedding a corrected line's speech only: the
+/// embedder alone (worker 0.1.3+), no diarizer, so a line fix touches no
+/// GPU. An older worker rejects it; the caller then loads both.
+pub fn speaker_worker_load_embedder(embedder: &Path) -> serde_json::Value {
+    use crate::transcription::models::SPEAKER_EMBEDDER_ARTIFACT;
+    serde_json::json!({
+        "op": "load",
+        "id": "load",
+        "embedder": {"path": embedder, "sha256": SPEAKER_EMBEDDER_ARTIFACT.sha256},
+        "device": "auto",
+        "after_call": false,
+        "live": false,
+        "embed_threads": 1,
+    })
+}
+
 /// The `load` request for live labels during a call: the same two models,
 /// for live tracks only (the after-call pass runs in a worker of its own).
 pub fn speaker_worker_load_live(diarizer: &Path, embedder: &Path) -> serde_json::Value {
@@ -271,14 +287,11 @@ pub fn chosen() -> Result<Box<dyn SpeakerEngine>> {
                 "The speaker models are still downloading; try again when they're ready"
             ));
         };
-        return Ok(Box::new(
-            super::worker::WorkerEngine::new(
-                worker,
-                Vec::new(),
-                Some(speaker_worker_load(&diarizer, &embedder)),
-            )
-            .with_seeds(super::people::seeds_here()),
-        ));
+        return Ok(Box::new(super::worker::WorkerEngine::new(
+            worker,
+            Vec::new(),
+            Some(speaker_worker_load(&diarizer, &embedder)),
+        )));
     }
     let model = super::sortformer::installed_model()?;
     let program = std::env::current_exe()

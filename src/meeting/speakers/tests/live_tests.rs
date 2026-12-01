@@ -339,7 +339,6 @@ fn launch(program: PathBuf, busy: Option<Arc<AtomicBool>>) -> Launch {
         program,
         args: Vec::new(),
         load: Some(serde_json::json!({"op": "load", "live": true, "after_call": false})),
-        people: Vec::new(),
         busy,
     }
 }
@@ -613,6 +612,7 @@ fn write_live(meeting: &Meeting, spans: &[(u64, u64, u32)], next_number: u32) {
         state: LiveState::Closed,
         frontier_ms: 12_000,
         settled_until_ms: 12_000,
+        heard_ms: None,
         next_number,
         spans: spans
             .iter()
@@ -868,4 +868,54 @@ fn a_voice_keeps_its_live_number_across_a_stretch_live_labels_lost() {
         meeting.labels(),
         ["Speaker 1", "You", "Speaker 2", "Speaker 1"]
     );
+}
+
+/// CE #1: a worker that dies before anything settled restarts at 0, and
+/// the restart must still be seeded with the call's `speaker-N` voices
+/// (not remembered people), or every voice is renumbered.
+#[test]
+fn a_restart_at_zero_keeps_the_calls_speaker_seeds() {
+    let mut session = Session::new();
+    session.opened(0);
+    session.captured(&vec![0; 3 * 16_000]);
+    session.piece_sent(3 * 16_000);
+    session.update(
+        update(3_000, 0, vec![span(1, 0, 2_500, 1, false)]),
+        48_000,
+        &[voice(1, Some(vec![1.0, 0.0]), &[])],
+    );
+    assert!(session.open_seeds().is_empty(), "first open: none");
+    let t0 = session.died();
+    assert_eq!(t0, 0, "nothing settled: the restart begins at 0");
+    let seeds = session.open_seeds();
+    assert_eq!(seeds.len(), 1);
+    assert_eq!(seeds[0]["key"], "speaker-1");
+}
+
+/// CE #1: a dead generation's bridge spans show, but they do not count as
+/// heard by the current generation for the after-call reconciliation.
+#[test]
+fn bridge_spans_do_not_inflate_what_the_current_generation_heard() {
+    let mut session = Session::new();
+    session.opened(0);
+    for _ in 0..20 {
+        session.captured(&[0; 16_000]);
+        session.piece_sent(16_000);
+    }
+    session.update(
+        update(
+            20_000,
+            5_000,
+            vec![span(1, 0, 5_000, 1, true), span(2, 5_500, 19_000, 1, false)],
+        ),
+        20 * 16_000,
+        &[voice(1, Some(vec![1.0, 0.0]), &[])],
+    );
+    let t0 = session.died();
+    assert_eq!(t0, 5 * 16_000);
+    session.opened(t0);
+    session.update(update(8_000, 5_000, vec![]), 3 * 16_000, &[]);
+    let file = session.file(None, None);
+    assert_eq!(file.frontier_ms, 19_000, "display still bridges");
+    assert_eq!(file.heard_ms, Some(8_000), "but only 8 s were heard again");
 }

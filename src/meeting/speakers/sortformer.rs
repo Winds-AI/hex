@@ -135,7 +135,7 @@ impl SpeakerEngine for Sortformer {
         });
         let mut resampler =
             Some(crate::dictation::StreamingResampler::new(rate).map_err(|error| eyre!(error))?);
-        let mut samples = reader.samples::<f32>();
+        let mut samples = crate::meeting::transcript::track_samples(&mut reader);
         let blocks = std::iter::from_fn(|| {
             let mut block = Vec::with_capacity(rate as usize);
             for sample in samples.by_ref().take(rate as usize) {

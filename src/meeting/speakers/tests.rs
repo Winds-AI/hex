@@ -9,12 +9,17 @@ use super::engine::{Gate, Progress, SpeakerEngine, TrackAnalysis, VoiceSpan};
 use super::projection::{Label, Provenance, State, Voice};
 use super::store::{self, Boundary, Loaded};
 
+mod algebra_worker_prop_tests;
+mod async_enrich_prop_tests;
 mod engine_tests;
 mod evidence_tests;
+mod export_crash_prop_tests;
 mod handoff_tests;
 mod history_tests;
 mod identity_tests;
+mod live_session_prop_tests;
 mod live_tests;
+mod people_parity_prop_tests;
 mod people_tests;
 mod projection_tests;
 mod real_call;

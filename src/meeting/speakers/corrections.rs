@@ -156,6 +156,12 @@ pub(super) fn correct_later(
         .name("meeting-speakers-line".into())
         .spawn(move || {
             crate::transcription::background_priority::deprioritize_background_thread();
+            // One line embed at a time, however fast the person clicks: a
+            // second fix waits for the first's embedder instead of loading
+            // its own worker beside it (CE #3).
+            let _slot = LINE_SLOT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if enrich(&directory, &pending, &mut *embedder) {
                 super::export::refresh(&directory);
             }
@@ -165,13 +171,26 @@ pub(super) fn correct_later(
     Ok((applied, enriching))
 }
 
+/// Serializes [`correct_later`]'s line embeds.
+static LINE_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A line fix whose lines lack the cosine a vote needs: its lines, and
 /// which correction it is (when it was made, and how many corrections
 /// there were with it).
 struct Pending {
     lines: Vec<LineRef>,
+    id: u64,
     at_ms: u64,
-    count: usize,
+}
+
+impl Pending {
+    fn matches(&self, correction: &Correction) -> bool {
+        if self.id != 0 {
+            correction.id == self.id
+        } else {
+            correction.at_ms == self.at_ms
+        }
+    }
 }
 
 /// Saves `fix`; for a line fix, also says which of its lines still need
@@ -191,12 +210,13 @@ fn record_fix(directory: &Path, fix: Fix) -> Result<(Applied, Option<Pending>)> 
     };
     let lines = fix_lines(directory, &fix);
     let at_ms = now_ms();
-    let (applied, count, wanted) = store::update(directory, |file| {
+    let (applied, wanted, id) = store::update(directory, |file| {
         let entries: Vec<TranscriptEntry> = read_ndjson(&directory.join("transcript.ndjson"))?;
         let applied = apply(file, &entries, manifest.imported, fix, at_ms)?;
         let wanted =
             manifest.audio_removed_at_ms.is_none() && super::evidence::wants_cosine(file, &lines);
-        Ok((applied, file.corrections.len(), wanted))
+        let id = file.corrections.last().map_or(0, |c| c.id);
+        Ok((applied, wanted, id))
     })?;
     if let Some((speaker, name)) = remember
         && let Err(error) = remember_speaker(directory, speaker, people::Who::Named(&name))
@@ -204,11 +224,7 @@ fn record_fix(directory: &Path, fix: Fix) -> Result<(Applied, Option<Pending>)> 
         // The name stands for this meeting either way.
         tracing::warn!(%error, "could not remember a speaker's voice");
     }
-    let pending = wanted.then_some(Pending {
-        lines,
-        at_ms,
-        count,
-    });
+    let pending = wanted.then_some(Pending { lines, id, at_ms });
     Ok((applied, pending))
 }
 
@@ -242,15 +258,24 @@ fn enrich(
     let Some(file) = loaded.file() else {
         return false;
     };
-    let Some((against, cosines)) =
+    // Lines whose cosine another fix's thread stored first (a fix since
+    // taken back, or a second fix of the same line) need no embedding, but
+    // this fix still has to be weighed with it: nothing else will.
+    let computed = if super::evidence::wants_cosine(file, &pending.lines) {
         super::evidence::lazy_cosines(directory, file, &pending.lines, embedder)
-    else {
+    } else {
+        file.current
+            .clone()
+            .map(|against| (against, Vec::new()))
+            .filter(|_| file.corrections.iter().any(|c| pending.matches(c)))
+    };
+    let Some((against, cosines)) = computed else {
         return false;
     };
     let Ok(manifest) = read_manifest(directory) else {
         return false;
     };
-    if cosines.is_empty() {
+    if cosines.is_empty() && super::evidence::wants_cosine(file, &pending.lines) {
         return false;
     }
     let saved = store::update(directory, |file| {
@@ -268,49 +293,101 @@ fn enrich(
     saved.is_ok()
 }
 
-/// Records the latest correction again when it is still `pending`'s (no
-/// correction since, made against the current analysis) and its lines now
-/// vote otherwise: its votes, promotion, vouches, and questions are worked
-/// out anew, exactly as [`apply`] would have with these cosines.
+/// Records `pending`'s correction again when its lines now vote otherwise
+/// (found by when it was made, against the current analysis): it and every
+/// correction made after it are worked out anew, in order, exactly as
+/// [`apply`] would have with these cosines, so a later fix that contradicts
+/// a promotion this one now makes still withdraws it (CE #3: a second
+/// click while the cosine was being computed no longer drops the vote).
+/// Left as it is when a later correction answers a question the replay
+/// would ask again under a new id.
 fn weigh_again(
     file: &mut SpeakerFile,
     entries: &[TranscriptEntry],
     imported: bool,
     pending: &Pending,
 ) {
-    let Some(last) = file.corrections.last() else {
+    let Some(index) = file.corrections.iter().rposition(|correction| {
+        pending.matches(correction)
+            && correction.against == file.current
+            && matches!(correction.op, Op::Assign { .. })
+    }) else {
         return;
     };
-    let Op::Assign { lines, votes, .. } = &last.op else {
+    let Op::Assign { lines, votes, .. } = &file.corrections[index].op else {
         return;
     };
-    if file.corrections.len() != pending.count
-        || last.at_ms != pending.at_ms
-        || last.against != file.current
-        || line_votes(file, lines) == *votes
+    if line_votes(file, lines) == *votes {
+        return;
+    }
+    let tail = &file.corrections[index..];
+    if tail
+        .iter()
+        .any(|correction| correction.against != file.current)
     {
         return;
     }
-    let Some(mut correction) = file.corrections.pop() else {
+    let raised: Vec<u64> = tail
+        .iter()
+        .flat_map(|correction| correction.raised.iter().copied())
+        .collect();
+    let answers_raised = tail[1..].iter().any(|correction| match &correction.op {
+        Op::Answer { question, .. } => raised.contains(question),
+        Op::Resolve { questions } => questions.iter().any(|q| raised.contains(q)),
+        Op::Settle { .. } => true,
+        _ => false,
+    });
+    if answers_raised {
         return;
-    };
-    file.questions
-        .retain(|q| !correction.raised.contains(&q.id));
-    if let Op::Assign { votes, promote, .. } = &mut correction.op {
-        votes.clear();
-        *promote = None;
     }
-    let mut shown = entries.to_vec();
-    let voices = project(&Loaded::Ready(file.clone()), &mut shown, imported);
-    record(
-        file,
-        entries,
-        &shown,
-        &voices,
-        imported,
-        correction.op,
-        correction.at_ms,
-    );
+    let replay: Vec<Correction> = file.corrections.drain(index..).collect();
+    file.questions.retain(|q| !raised.contains(&q.id));
+    for mut correction in replay {
+        if let Op::Assign { votes, promote, .. } = &mut correction.op {
+            votes.clear();
+            *promote = None;
+        }
+        let mut shown = entries.to_vec();
+        let voices = project(&Loaded::Ready(file.clone()), &mut shown, imported);
+        if let Op::Merge {
+            from,
+            into,
+            answers,
+        } = &mut correction.op
+        {
+            // The questions it settled may be new ones now.
+            *answers = merge_answers(&voices, *from, *into);
+        }
+        record_with_id(
+            file,
+            entries,
+            &shown,
+            &voices,
+            imported,
+            correction.op,
+            correction.at_ms,
+            Some(correction.id),
+        );
+    }
+}
+
+/// The open questions a merge of `from` into `into` settles: one asking
+/// whether one of them is the other. Worked out against `voices` as they
+/// are when the merge is made, and again when a replay remakes it
+/// ([`weigh_again`]), whose questions may have new ids.
+fn merge_answers(voices: &Voices, from: u32, into: u32) -> Vec<u64> {
+    let (from_root, into_root) = (voices.root_of(from), voices.root_of(into));
+    voices
+        .review
+        .iter()
+        .filter(|item| {
+            item.candidate.as_ref().is_some_and(|(candidate, _)| {
+                let pair = (voices.root_of(*candidate), item.speaker);
+                pair == (from_root, into_root) || pair == (into_root, from_root)
+            })
+        })
+        .map(|item| item.question)
+        .collect()
 }
 
 /// Teaches the voice of `speaker`, which the user just confirmed as
@@ -409,8 +486,22 @@ fn record(
     shown: &[TranscriptEntry],
     voices: &Voices,
     imported: bool,
+    op: Op,
+    at_ms: u64,
+) -> String {
+    record_with_id(file, entries, shown, voices, imported, op, at_ms, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_with_id(
+    file: &mut SpeakerFile,
+    entries: &[TranscriptEntry],
+    shown: &[TranscriptEntry],
+    voices: &Voices,
+    imported: bool,
     mut op: Op,
     at_ms: u64,
+    preserve_id: Option<u64>,
 ) -> String {
     if let Op::Assign { lines, votes, .. } = &mut op {
         *votes = line_votes(file, lines);
@@ -429,12 +520,21 @@ fn record(
         }
         heard.push(vouch);
     }
+    let id = preserve_id.filter(|&id| id != 0).unwrap_or_else(|| {
+        file.corrections
+            .iter()
+            .map(|c| c.id)
+            .max()
+            .unwrap_or(0)
+            .max(file.revision)
+            + 1
+    });
     let mut correction = Correction {
+        id,
         at_ms,
         op,
         heard,
         against: file.current.clone(),
-        legacy: false,
         raised: Vec::new(),
     };
     let mut preview = file.clone();
@@ -770,7 +870,11 @@ fn op_for(
         }
         Fix::ClearName { speaker: id } => {
             known(id)?;
-            if !matches!(voices.label_for(id), Label::Named(_)) {
+            // A speaker may read as a remembered person (put on after this
+            // projection); clearing it keeps that person off it.
+            if !matches!(voices.label_for(id), Label::Named(_))
+                && super::people::everyone().is_empty()
+            {
                 return Err(eyre!("Speaker {id} has no name to clear"));
             }
             (
@@ -825,19 +929,7 @@ fn op_for(
                     voices.label_for(into)
                 ));
             }
-            // A question asking whether one of them is the other is
-            // answered by this.
-            let answers = voices
-                .review
-                .iter()
-                .filter(|item| {
-                    item.candidate.as_ref().is_some_and(|(candidate, _)| {
-                        let pair = (voices.root_of(*candidate), item.speaker);
-                        pair == (from_root, into_root) || pair == (into_root, from_root)
-                    })
-                })
-                .map(|item| item.question)
-                .collect();
+            let answers = merge_answers(voices, from, into);
             (
                 Op::Merge {
                     from,

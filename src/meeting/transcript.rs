@@ -1595,6 +1595,26 @@ pub(super) fn transcribe(
     Ok(join_entries(entries, origin_ms, &envelope))
 }
 
+/// A meeting track's samples as floats in -1..1, whichever way it was stored:
+/// 16-bit PCM (what Hex captures now) or 32-bit float (meetings recorded
+/// before).
+pub(crate) fn track_samples<R: std::io::Read>(
+    reader: &mut WavReader<R>,
+) -> Box<dyn Iterator<Item = hound::Result<f32>> + '_> {
+    let spec = reader.spec();
+    match spec.sample_format {
+        hound::SampleFormat::Float => Box::new(reader.samples::<f32>()),
+        hound::SampleFormat::Int => {
+            let scale = (1_i64 << spec.bits_per_sample.clamp(1, 32).saturating_sub(1)) as f32;
+            Box::new(
+                reader
+                    .samples::<i32>()
+                    .map(move |sample| sample.map(|sample| sample as f32 / scale)),
+            )
+        }
+    }
+}
+
 /// Transcribes a track's WAV into `transcript`, a new one.
 fn transcribe_file(
     mut transcribe: impl FnMut(&Chunk) -> Result<Transcript>,
@@ -1611,7 +1631,7 @@ fn transcribe_file(
     let source_rate = reader.spec().sample_rate;
     let mut resampler = StreamingResampler::new(source_rate).map_err(|error| eyre!(error))?;
     let mut chunker = Chunker::new(source);
-    let mut samples = reader.samples::<f32>();
+    let mut samples = track_samples(&mut reader);
     let mut block = Vec::with_capacity(source_rate as usize);
     let mut fed = 0;
     let mut transcribe_chunk = |chunk: Chunk, transcript: &mut TrackTranscript| -> Result<()> {
@@ -1703,7 +1723,7 @@ pub(super) fn echo_report(
         let mut old_track = TrackTranscript::new(*source, *origin_ms);
         let mut new_track = TrackTranscript::new(*source, *origin_ms);
         let mut fed = 0;
-        let samples = reader.samples::<f32>().collect::<Result<Vec<_>, _>>()?;
+        let samples = track_samples(&mut reader).collect::<Result<Vec<_>, _>>()?;
         let mut chunks = Vec::new();
         for block in samples.chunks(rate as usize) {
             let resampled = resampler.push(block);

@@ -25,21 +25,16 @@ use crate::durable::sync_directory;
 
 /// The file's name inside the meeting folder.
 pub(crate) const FILE: &str = "speakers.json";
-/// The layout this Hex writes. A file with a higher version is ignored.
-/// Version 2 added the timed evidence, review items, and the notes
-/// binding; a version 1 file reads as a version 2 file without them.
-/// Version 3 keeps what the person confirmed as its own evidence (each
-/// correction carries the speech it vouched for) and the identity
-/// questions outside the analysis, so neither depends on the latest run;
-/// a version 2 file is upgraded as it is read (`upgrade`).
+/// The layout this Hex writes. A file with a higher version is ignored
+/// ([`Loaded::Newer`]; a version 4 file is read-only to an older Hex, which
+/// reports it as from a newer one).
 /// Version 4 keeps each run's raw proposal as an immutable generation
 /// beside the host's binding of it (the analysis, in meeting ids), with a
 /// pointer to the authoritative after-call one; links every correction and
 /// question to the generation (and voice) it was made against; adds
 /// question kinds, "keep what I confirmed" resolutions, and promotions of a
-/// voice by two agreeing line fixes. Versions 1-3 are read as version 4
-/// (their provenance marked legacy); a version 4 file is read-only to an
-/// older Hex, which reports it as from a newer one.
+/// voice by two agreeing line fixes. Versions 1-3 were internal development
+/// formats that never shipped: they are not read ([`Loaded::Unreadable`]).
 pub(crate) const SCHEMA_VERSION: u32 = 4;
 /// Generations kept: the current one and the latest earlier ones.
 pub(crate) const GENERATIONS_KEPT: usize = 4;
@@ -60,6 +55,11 @@ pub struct SpeakerFile {
     /// caught up later.
     #[serde(default)]
     pub exported_revision: u64,
+    /// The remembered people the exported Markdown was written with
+    /// (`people::fingerprint`): a learn, rename or forget that could change
+    /// a recognized speaker's label leaves the export out of date too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_people_sha256: Option<String>,
     /// The host's binding of the current generation: its voices in meeting
     /// ids, and its verdict on each transcript line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,10 +176,6 @@ pub struct Question {
     pub generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<VoiceRef>,
-    /// Raised before Hex recorded where questions come from (version 3 or
-    /// older): its provenance is not known.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub legacy: bool,
     /// What it asks: whether a voice a run proposed is `speaker`, or whether
     /// confirmed speech of `speaker` that a run heard no voice in (or could
     /// not decide) is still theirs.
@@ -327,6 +323,7 @@ impl Default for SpeakerFile {
             revision: 0,
             next_speaker: 1,
             exported_revision: 0,
+            exported_people_sha256: None,
             analysis: None,
             generations: Vec::new(),
             current: None,
@@ -368,10 +365,6 @@ pub struct Analysis {
     /// different models are never compared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_model: Option<String>,
-    /// A version 2 file's review items; upgraded into
-    /// [`SpeakerFile::questions`] as it is read, never written.
-    #[serde(default, skip_serializing)]
-    pub review: Vec<Review>,
 }
 
 /// One voice the engine heard, with its meeting speaker id.
@@ -401,14 +394,6 @@ pub struct StoredSpan {
     /// share of a line: that is coverage, kept in [`Score`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f32>,
-}
-
-/// A confirmed speaker a run could not match without guessing.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Review {
-    pub speaker: u32,
-    /// The run's speakers that may be them, most likely first.
-    pub candidates: Vec<u32>,
 }
 
 /// The engine's verdict on one transcript line.
@@ -521,6 +506,10 @@ pub enum JobState {
 /// One correction, as stored.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Correction {
+    /// Stable monotonic id allocated under the writer lock so two fixes in the
+    /// same millisecond stay distinct during async replay (`weigh_again`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub id: u64,
     pub at_ms: u64,
     #[serde(flatten)]
     pub op: Op,
@@ -531,11 +520,6 @@ pub struct Correction {
     /// there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub against: Option<String>,
-    /// Made before Hex recorded that (version 3 or older): the vouched
-    /// speech was reconstructed or captured without its generation, so it is
-    /// never used to remember a voice.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub legacy: bool,
     /// Questions this correction raised (a yes that covered only part of a
     /// voice asks about the rest; a fix that contradicts a promotion asks
     /// about that voice). Undo of the correction takes them back with it.
@@ -669,30 +653,27 @@ pub(super) fn parse(data: &[u8]) -> Loaded {
         Ok(version) if version.schema_version > SCHEMA_VERSION => {
             Loaded::Newer(version.schema_version)
         }
-        Ok(version) => match serde_json::from_slice::<SpeakerFile>(data) {
-            Ok(mut file) => {
-                if version.schema_version < 3 {
-                    upgrade(&mut file);
-                }
-                if version.schema_version < 4 {
-                    mark_legacy(&mut file);
-                }
-                match validate(&mut file) {
-                    Ok(()) => Loaded::Ready(file),
-                    Err(error) => Loaded::Unreadable(error),
-                }
-            }
+        Ok(version) if version.schema_version < SCHEMA_VERSION => Loaded::Unreadable(format!(
+            "it is in format {}, an earlier development format this Hex no longer reads",
+            version.schema_version
+        )),
+        Ok(_) => match serde_json::from_slice::<SpeakerFile>(data) {
+            Ok(mut file) => match validate(&mut file) {
+                Ok(()) => Loaded::Ready(file),
+                Err(error) => Loaded::Unreadable(error),
+            },
             Err(error) => Loaded::Unreadable(error.to_string()),
         },
         Err(error) => Loaded::Unreadable(error.to_string()),
     }
 }
 
-/// Reads a version 1 or 2 file as version 3: each correction that named,
-/// merged, or marked a speaker vouches for the speech that speaker had in
-/// the analysis it was made over (the stored one: those versions kept no
-/// other), and the analysis's review items become questions.
-pub(super) fn upgrade(file: &mut SpeakerFile) {
+/// Gives each correction of a hand-built `file` (the preview, tests) the
+/// evidence a correction made in the pane carries: a name, "me", a merge or
+/// a line given to a speaker the person saw vouches for the speech those
+/// speakers have in the stored analysis. Corrections that already carry
+/// evidence are left as they are.
+pub(super) fn vouch_by_analysis(file: &mut SpeakerFile) {
     for index in 0..file.corrections.len() {
         if !file.corrections[index].heard.is_empty() {
             continue;
@@ -720,48 +701,6 @@ pub(super) fn upgrade(file: &mut SpeakerFile) {
             .filter(|vouch| !vouch.stretches.is_empty())
             .collect();
         file.corrections[index].heard = heard;
-    }
-    let Some(analysis) = file.analysis.as_mut() else {
-        return;
-    };
-    for review in std::mem::take(&mut analysis.review) {
-        for candidate in review.candidates {
-            let stretches = super::identity::coalesce(
-                analysis
-                    .spans
-                    .iter()
-                    .filter(|span| span.speaker == candidate)
-                    .map(StoredSpan::stretch)
-                    .collect(),
-            );
-            if stretches.is_empty() {
-                continue;
-            }
-            file.questions.push(Question {
-                id: file.next_question.max(1),
-                speaker: review.speaker,
-                kind: QuestionKind::Voice,
-                generation: None,
-                voice: None,
-                legacy: true,
-                stretches,
-            });
-            file.next_question = file.next_question.max(1) + 1;
-        }
-    }
-}
-
-/// Reads a version 1-3 file as version 4: every confirmed fact and the
-/// whole Undo history are kept as they are; what Hex did not record then
-/// (which generation each correction and question was made against) is
-/// marked legacy rather than guessed. The analysis stays the binding of a
-/// run whose raw proposal was not kept.
-pub(super) fn mark_legacy(file: &mut SpeakerFile) {
-    for correction in &mut file.corrections {
-        correction.legacy = true;
-    }
-    for question in &mut file.questions {
-        question.legacy = true;
     }
 }
 

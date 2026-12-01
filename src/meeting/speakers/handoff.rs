@@ -32,7 +32,7 @@ use super::worker::{Event, Stop, WireAttribution, WireShare, WireSpan, WireVoice
 
 /// How long a parked worker waits for its after-call pass (which starts a
 /// few seconds after Stop) before it is let go.
-const IDLE: Duration = Duration::from_secs(90);
+const IDLE: Duration = Duration::from_secs(300);
 /// How often a waiting watchdog looks at Hex quitting.
 const QUIT_POLL: Duration = Duration::from_millis(250);
 /// The live track's sample rate.
@@ -325,41 +325,63 @@ pub(super) fn reuse(
 /// voice the merge pass would join (`similar_voices`) takes the older id's
 /// number, and numbers run 1..N by first appearance.
 struct Ids {
-    into: BTreeMap<u32, u32>,
+    /// Union-find over raw voice ids: each joined set's root is its lowest
+    /// id, so chains, cycles and repeated pairs all land on one voice.
+    root: BTreeMap<u32, u32>,
     numbers: BTreeMap<u32, u32>,
 }
+
+/// An ambiguous answer whose two leaders are one voice is that voice only if
+/// no third voice is still in it: one with this much speech of its own...
+const CROSSTALK_SEC: f64 = 0.4;
+/// ...or within this share of the line's speech of the joined voice (the
+/// worker's `min_margin`).
+const MIN_MARGIN: f64 = 0.1;
 
 impl Ids {
     fn of(spans: &[WireSpan], similar: &[WireSimilar]) -> Self {
         let mut ids = Self {
-            into: similar
-                .iter()
-                .filter(|pair| pair.speaker != pair.similar_to)
-                .map(|pair| (pair.speaker, pair.similar_to))
-                .collect(),
+            root: BTreeMap::new(),
             numbers: BTreeMap::new(),
         };
+        for pair in similar {
+            ids.join(pair.speaker, pair.similar_to);
+        }
         for span in ordered(spans) {
             ids.get(span.speaker);
         }
         ids
     }
 
+    fn find(&self, raw: u32) -> u32 {
+        let mut id = raw;
+        while let Some(&parent) = self.root.get(&id) {
+            if parent == id {
+                break;
+            }
+            id = parent;
+        }
+        id
+    }
+
+    fn join(&mut self, a: u32, b: u32) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            let (low, high) = (a.min(b), a.max(b));
+            self.root.insert(high, low);
+        }
+    }
+
     /// The number of raw voice `raw`, given on first sight.
     fn get(&mut self, raw: u32) -> u32 {
-        let mut id = raw;
-        for _ in 0..=self.into.len() {
-            match self.into.get(&id) {
-                Some(&into) => id = into,
-                None => break,
-            }
-        }
+        let id = self.find(raw);
         let next = self.numbers.len() as u32 + 1;
         *self.numbers.entry(id).or_insert(next)
     }
 
     /// An `attribute` answer in these numbers: the shares of merged voices
-    /// add up, and a tie between two voices that are one is that voice.
+    /// add up, and a tie between two voices that are one is that voice,
+    /// unless another voice still contends for the line.
     fn remap(&mut self, answer: &mut WireAttribution) {
         answer.speaker = answer.speaker.map(|raw| self.get(raw));
         let mut shares: Vec<WireShare> = Vec::new();
@@ -382,8 +404,29 @@ impl Ids {
             )
             && self.get(best) == self.get(second)
         {
-            answer.speaker = Some(self.get(best));
-            answer.reason = None;
+            let joined = self.get(best);
+            let mine = answer
+                .breakdown
+                .iter()
+                .filter(|share| share.speaker == joined)
+                .map(|share| share.sec)
+                .sum::<f64>();
+            let speech = answer
+                .speech_sec
+                .filter(|sec| *sec > 0.0)
+                .unwrap_or_else(|| answer.breakdown.iter().map(|share| share.sec).sum());
+            let contended = answer.breakdown.iter().any(|share| {
+                share.speaker != joined
+                    && (share.sec >= CROSSTALK_SEC
+                        || (speech > 0.0 && (mine - share.sec) / speech < MIN_MARGIN))
+            });
+            // When `breakdown` is empty (every voice was below the worker's
+            // 0.50 activity floor, e.g. 0.40/0.39/0.38), we cannot rule out a
+            // third sub-threshold contender, so preserve ambiguity.
+            if !answer.breakdown.is_empty() && mine > 0.0 && !contended {
+                answer.speaker = Some(joined);
+                answer.reason = None;
+            }
         }
     }
 }
@@ -480,27 +523,32 @@ fn analysis_of(closed: &Closed, ids: &mut Ids, worker: &Worker) -> TrackAnalysis
 }
 
 /// SHA-256 of `wav`'s samples as the live track took them in, which is how
-/// `hexspk-worker` hashes a live track's `audio`: each 32-bit float sample
-/// as Hex hands it over (clamped, scaled to 16 bits, `live::Resample`),
-/// decoded back as the worker does (/ 32768), as little-endian f32. `None`
-/// unless `wav` is 16 kHz mono 32-bit float with exactly `frames` samples.
+/// `hexspk-worker` hashes a live track's `audio`: each sample as Hex hands it
+/// over (clamped, scaled to 16 bits, `live::Resample`), decoded back as the
+/// worker does (/ 32768), as little-endian f32. The track is 16-bit PCM
+/// (already that quantisation) or, for meetings recorded before, 32-bit
+/// float. `None` unless `wav` is 16 kHz mono with exactly `frames` samples.
 pub(super) fn live_sha256(wav: &Path, frames: u64) -> Option<String> {
     let mut reader = hound::WavReader::open(wav).ok()?;
     let spec = reader.spec();
-    if spec.channels != 1
-        || spec.sample_rate != RATE
-        || spec.sample_format != hound::SampleFormat::Float
-        || spec.bits_per_sample != 32
-        || u64::from(reader.duration()) != frames
-    {
+    if spec.channels != 1 || spec.sample_rate != RATE || u64::from(reader.duration()) != frames {
         return None;
     }
+    let samples: Box<dyn Iterator<Item = hound::Result<i16>>> =
+        match (spec.sample_format, spec.bits_per_sample) {
+            (hound::SampleFormat::Int, 16) => Box::new(reader.samples::<i16>()),
+            (hound::SampleFormat::Float, 32) => Box::new(
+                reader
+                    .samples::<f32>()
+                    .map(|sample| sample.map(crate::meeting::pcm16)),
+            ),
+            _ => return None,
+        };
     const BUFFER: usize = 256 * 1024;
     let mut hasher = Sha256::new();
     let mut buffer: Vec<u8> = Vec::with_capacity(BUFFER + 4);
-    for sample in reader.samples::<f32>() {
-        let sample = (sample.ok()?.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
-        buffer.extend_from_slice(&(f32::from(sample) / 32_768.0).to_le_bytes());
+    for sample in samples {
+        buffer.extend_from_slice(&(f32::from(sample.ok()?) / 32_768.0).to_le_bytes());
         if buffer.len() >= BUFFER {
             hasher.update(&buffer);
             buffer.clear();
@@ -514,4 +562,219 @@ pub(super) fn live_sha256(wav: &Path, frames: u64) -> Option<String> {
             .map(|byte| format!("{byte:02x}"))
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod ids_tests {
+    use super::*;
+    use crate::meeting::speakers::worker::WireRival;
+
+    fn pairs(list: &[(u32, u32)]) -> Vec<WireSimilar> {
+        list.iter()
+            .map(|&(speaker, similar_to)| WireSimilar {
+                speaker,
+                similar_to,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn similar_voices_join_transitively_through_chains_cycles_and_repeats() {
+        let mut ids = Ids::of(
+            &[],
+            &pairs(&[(3, 2), (2, 1), (1, 3), (3, 2), (5, 4), (4, 6)]),
+        );
+        assert_eq!(ids.find(3), 1);
+        assert_eq!(ids.find(2), 1);
+        assert_eq!(ids.find(6), 4);
+        assert_eq!(ids.get(2), ids.get(3));
+        assert_eq!(ids.get(1), ids.get(3));
+        assert_eq!(ids.get(6), ids.get(5));
+        assert_ne!(ids.get(5), ids.get(1));
+        // A repeated pair with another target does not split the first join.
+        let mut ids = Ids::of(&[], &pairs(&[(2, 1), (2, 3)]));
+        assert_eq!(ids.get(1), ids.get(3));
+    }
+
+    fn ambiguous(breakdown: &[(u32, f64)], speech_sec: f64) -> WireAttribution {
+        WireAttribution {
+            start: 0.0,
+            end: 5.0,
+            speaker: None,
+            reason: Some("ambiguous".into()),
+            speech_sec: Some(speech_sec),
+            breakdown: breakdown
+                .iter()
+                .map(|&(speaker, sec)| WireShare { speaker, sec })
+                .collect(),
+            best: Some(WireRival { speaker: Some(1) }),
+            second: Some(WireRival { speaker: Some(2) }),
+        }
+    }
+
+    #[test]
+    fn a_tie_between_joined_voices_resolves_only_without_a_third_contender() {
+        let mut ids = Ids::of(&[], &pairs(&[(2, 1)]));
+        let mut answer = ambiguous(&[(1, 2.0), (2, 2.0), (3, 0.1)], 4.1);
+        ids.remap(&mut answer);
+        assert_eq!(answer.speaker, Some(ids.get(1)));
+        assert_eq!(answer.reason, None);
+
+        let mut answer = ambiguous(&[(1, 2.0), (2, 2.0), (3, 0.5)], 4.5);
+        ids.remap(&mut answer);
+        assert_eq!(answer.speaker, None, "a third voice in crosstalk");
+        assert_eq!(answer.reason.as_deref(), Some("ambiguous"));
+    }
+    /// Union-find over random `similar_voices` graphs (chains, cycles,
+    /// stars, repeats, self-loops) is an equivalence relation whose root is
+    /// the lowest voice of each class, and numbers follow the classes.
+    #[test]
+    fn similar_voices_form_an_equivalence_with_the_lowest_root() {
+        let mut state: u64 = 0x1d5_352;
+        let mut next = |n: u64| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d) % n
+        };
+        for case in 0..1_000 {
+            let voices = 1 + next(10) as u32;
+            let edges: Vec<(u32, u32)> = (0..next(14))
+                .map(|_| {
+                    (
+                        1 + next(u64::from(voices)) as u32,
+                        1 + next(u64::from(voices)) as u32,
+                    )
+                })
+                .collect();
+            let mut ids = Ids::of(&[], &pairs(&edges));
+            // Reference classes by repeated relaxation.
+            let mut class: Vec<u32> = (0..=voices).collect();
+            loop {
+                let mut changed = false;
+                for &(a, b) in &edges {
+                    let low = class[a as usize].min(class[b as usize]);
+                    for v in [a, b] {
+                        if class[v as usize] != low {
+                            class[v as usize] = low;
+                            changed = true;
+                        }
+                    }
+                }
+                for v in 1..=voices {
+                    let root = class[class[v as usize] as usize];
+                    if class[v as usize] != root {
+                        class[v as usize] = root;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for a in 1..=voices {
+                assert_eq!(
+                    ids.find(a),
+                    class[a as usize],
+                    "case {case}: {edges:?} voice {a}"
+                );
+                for b in 1..=voices {
+                    let same = class[a as usize] == class[b as usize];
+                    assert_eq!(
+                        ids.get(a) == ids.get(b),
+                        same,
+                        "case {case}: {edges:?} {a}~{b}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A tie between joined voices never resolves while a third voice has
+    /// 0.4 s of crosstalk or is within the margin of the joined voice.
+    #[test]
+    fn a_contended_tie_stays_ambiguous_over_random_shares() {
+        let mut state: u64 = 0xa3b_352;
+        let mut unit = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..2_000 {
+            let mut ids = Ids::of(&[], &pairs(&[(2, 1)]));
+            let (one, two, third) = (unit() * 3.0, unit() * 3.0, unit() * 1.5);
+            let speech = one + two + third;
+            let mut answer = ambiguous(&[(1, one), (2, two), (3, third)], speech);
+            ids.remap(&mut answer);
+            let contended = third >= CROSSTALK_SEC
+                || (speech > 0.0 && ((one + two) - third) / speech < MIN_MARGIN);
+            if contended {
+                assert_eq!(answer.speaker, None, "case {case}: {one} {two} {third}");
+                assert_eq!(answer.reason.as_deref(), Some("ambiguous"), "case {case}");
+            } else {
+                assert_eq!(
+                    answer.speaker,
+                    Some(ids.get(1)),
+                    "case {case}: {one} {two} {third}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod wav_tests {
+    use super::*;
+
+    fn write(path: &Path, int: bool, samples: &[f32]) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: RATE,
+            bits_per_sample: if int { 16 } else { 32 },
+            sample_format: if int {
+                hound::SampleFormat::Int
+            } else {
+                hound::SampleFormat::Float
+            },
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for &sample in samples {
+            if int {
+                writer.write_sample(crate::meeting::pcm16(sample)).unwrap();
+            } else {
+                writer.write_sample(sample).unwrap();
+            }
+        }
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn a_16_bit_track_hashes_and_reads_as_its_float_original() {
+        let folder = std::env::temp_dir().join(format!("hex-wav-parity-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let samples: Vec<f32> = (0..4_000)
+            .map(|at| ((at as f32) * 0.013).sin() * 1.2)
+            .collect();
+        let (int, float) = (folder.join("i16.wav"), folder.join("f32.wav"));
+        write(&int, true, &samples);
+        write(&float, false, &samples);
+        let frames = samples.len() as u64;
+        assert_eq!(live_sha256(&int, frames), live_sha256(&float, frames));
+        assert!(live_sha256(&int, frames).is_some());
+        assert_eq!(live_sha256(&int, frames + 1), None);
+
+        let read = |path: &Path| -> Vec<f32> {
+            let mut reader = hound::WavReader::open(path).unwrap();
+            crate::meeting::transcript::track_samples(&mut reader)
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let (from_int, from_float) = (read(&int), read(&float));
+        assert_eq!(from_int.len(), from_float.len());
+        for (a, b) in from_int.iter().zip(&from_float) {
+            assert!((a - b.clamp(-1.0, 1.0)).abs() < 1.0e-4, "{a} vs {b}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

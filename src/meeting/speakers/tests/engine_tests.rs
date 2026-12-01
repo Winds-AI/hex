@@ -755,7 +755,7 @@ while read line; do
     *'"op":"attribute"'*) echo '{"event":"attribution","id":"x","job":"track-1","generation":"g-abc","results":[{"start":0.0,"end":2.0,"speaker":1,"activity":0.9,"margin":0.8,"speech_sec":1.9,"breakdown":[{"speaker":1,"sec":1.9}]},{"start":2.2,"end":4.0,"speaker":null,"reason":"ambiguous","speech_sec":1.6,"breakdown":[{"speaker":2,"sec":0.9},{"speaker":1,"sec":0.7}]}],"seq":5}';;
     *'"op":"embed"'*) touch "$(dirname "$0")/embedded"
        echo '{"event":"queued","job":"e","generation":"g-e","seq":6}'
-       echo '{"event":"embeddings","job":"e","generation":"g-e","terminal":true,"dim":2,"pooled":false,"seconds":[2.0],"vectors":[[0.99388,0.11043]],"seq":7}';;
+       echo '{"event":"embeddings","job":"e","generation":"g-e","terminal":true,"model_sha256":"98daf9bc","dim":2,"pooled":false,"seconds":[2.0],"vectors":[[0.99388,0.11043]],"seq":7}';;
     *'"op":"release"'*) echo '{"event":"released","seq":8}';;
     *'"op":"shutdown"'*) echo '{"event":"bye","seq":9}'; exit 0;;
   esac
@@ -1064,7 +1064,6 @@ done"#,
             .analyze(
                 "example",
                 std::path::Path::new("source.wav"),
-                &[],
                 &Gate::with_dictation(&cancelled, busy),
                 &mut |_| {},
             )

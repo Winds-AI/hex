@@ -320,7 +320,7 @@ fn the_export_and_a_rename_never_lose_each_others_changes() {
     );
 }
 
-fn speakers_file(meeting: &Meeting) -> store::SpeakerFile {
+pub(super) fn speakers_file(meeting: &Meeting) -> store::SpeakerFile {
     match store::load(&meeting.directory) {
         Loaded::Ready(file) => file,
         other => panic!("{other:?}"),
@@ -469,40 +469,6 @@ fn an_inconsistent_speakers_file_is_ignored_and_never_overwritten() {
 }
 
 #[test]
-fn a_version_one_file_reads_as_version_four() {
-    let meeting = Meeting::new(&call());
-    let entries = meeting.entries();
-    let line = super::super::store::LineRef::of(&entries[0]);
-    let v1 = serde_json::json!({
-        "schema_version": 1, "revision": 3, "next_speaker": 3, "exported_revision": 3,
-        "analysis": {"engine": "sortformer", "transcript_sha256": "", "finished_at_ms": 0,
-            "speakers": [{"id": 1, "source": "system"}, {"id": 2, "source": "system"}],
-            "lines": [{"source": "system", "start_ms": line.start_ms, "end_ms": line.end_ms,
-                "text": line.text, "decision": {"state": "speaker", "speaker": 2}}]},
-        "corrections": [{"at_ms": 0, "op": "name", "speaker": 2, "name": "Priya"}]
-    });
-    std::fs::write(
-        meeting.directory.join(store::FILE),
-        serde_json::to_vec(&v1).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(meeting.labels()[0], "Priya");
-    // The name vouches for what it was given over: the stored line.
-    let file = speakers_file(&meeting);
-    assert_eq!(file.corrections[0].heard[0].speaker, 2);
-    assert!(!file.corrections[0].heard[0].stretches.is_empty());
-    assert!(
-        file.corrections[0].legacy,
-        "its provenance is marked legacy"
-    );
-    meeting.analyze(&mut two_voices());
-    let file = speakers_file(&meeting);
-    assert_eq!(file.schema_version, 4);
-    assert!(file.corrections[0].legacy);
-    assert!(!file.analysis.unwrap().spans.is_empty());
-}
-
-#[test]
 fn a_lone_microphone_line_given_to_a_guest_reads_guest_without_any_analysis() {
     let meeting = Meeting::new(&[entry(MICROPHONE, 0, 9_000, "I'm the guest.")]);
     let entries = meeting.entries();
@@ -624,7 +590,7 @@ fn an_export_put_off_by_a_holder_is_caught_up_when_it_lets_go() {
 
 /// Notes as `summarize_with` publishes them: in the manifest, with the
 /// speakers revision they saw in the same write.
-fn with_notes(meeting: &Meeting, summary: &str) {
+pub(super) fn with_notes(meeting: &Meeting, summary: &str) {
     let mut manifest = read_manifest(&meeting.directory).unwrap();
     let (_, voices) = meeting.read();
     manifest.notes = Some(crate::meeting::notes::MeetingNotes {
@@ -832,7 +798,7 @@ fn the_separate_notes_file_says_it_is_out_of_date_after_a_correction() {
     export::refresh(&meeting.directory);
     with_notes(&meeting, "Zephyrine will send the numbers.");
     let mut manifest = read_manifest(&meeting.directory).unwrap();
-    crate::meeting::notes_file::write_after_notes(&mut manifest, true);
+    crate::meeting::notes_file::write_after_notes(&mut manifest, &meeting.directory, true);
     write_manifest(&meeting.directory, &manifest).unwrap();
     let notes = manifest.notes_export_path.clone().expect("a notes file");
     assert!(
@@ -870,7 +836,7 @@ fn the_separate_notes_file_warns_even_when_the_markdown_was_edited_elsewhere() {
     export::refresh(&meeting.directory);
     with_notes(&meeting, "P1 will send the numbers.");
     let mut manifest = read_manifest(&meeting.directory).unwrap();
-    crate::meeting::notes_file::write_after_notes(&mut manifest, true);
+    crate::meeting::notes_file::write_after_notes(&mut manifest, &meeting.directory, true);
     write_manifest(&meeting.directory, &manifest).unwrap();
     let path = manifest.export_path.clone().unwrap();
     let notes = manifest.notes_export_path.clone().unwrap();
@@ -911,7 +877,7 @@ fn a_notes_file_that_cannot_be_written_keeps_the_export_out_of_date() {
     write_manifest(&meeting.directory, &manifest).unwrap();
     with_notes(&meeting, "P1 will send the numbers.");
     let mut manifest = read_manifest(&meeting.directory).unwrap();
-    crate::meeting::notes_file::write_after_notes(&mut manifest, true);
+    crate::meeting::notes_file::write_after_notes(&mut manifest, &meeting.directory, true);
     write_manifest(&meeting.directory, &manifest).unwrap();
     let notes = manifest.notes_export_path.clone().unwrap();
     assert!(notes.starts_with(&folder));

@@ -10,7 +10,7 @@ use crate::meeting::{MeetingSource, TranscriptEntry};
 const SYSTEM: MeetingSource = MeetingSource::System;
 
 /// `count` call lines, ten seconds apart.
-fn lines(count: u64) -> Vec<TranscriptEntry> {
+pub(super) fn lines(count: u64) -> Vec<TranscriptEntry> {
     (0..count)
         .map(|index| {
             entry(
@@ -24,7 +24,7 @@ fn lines(count: u64) -> Vec<TranscriptEntry> {
 }
 
 /// An engine that hears voice `voices[i]` on line `i`.
-fn hearing(voices: &[u32]) -> FakeEngine {
+pub(super) fn hearing(voices: &[u32]) -> FakeEngine {
     FakeEngine::hearing(
         voices
             .iter()
@@ -37,7 +37,7 @@ fn hearing(voices: &[u32]) -> FakeEngine {
     )
 }
 
-fn name(meeting: &Meeting, speaker: u32, name: &str) {
+pub(super) fn name(meeting: &Meeting, speaker: u32, name: &str) {
     meeting
         .fix(Fix::Rename {
             speaker,
@@ -250,7 +250,7 @@ fn embedding_with(model: Option<&'static str>) -> std::rc::Rc<std::cell::Cell<us
 /// One voice (embedding `[1, 0]` of model "emb") over `count` lines, each
 /// with the clean speech a vote needs and, as an after-call run leaves it,
 /// no cosine yet.
-fn one_voice_without_cosines(count: u64) -> Meeting {
+pub(super) fn one_voice_without_cosines(count: u64) -> Meeting {
     let meeting = Meeting::new(&lines(count));
     let mut engine = hearing(&vec![1; count as usize]);
     engine.embedding_model = Some("emb".into());
@@ -270,7 +270,7 @@ fn one_voice_without_cosines(count: u64) -> Meeting {
     meeting
 }
 
-fn cosines(meeting: &Meeting) -> Vec<Option<f32>> {
+pub(super) fn cosines(meeting: &Meeting) -> Vec<Option<f32>> {
     store::load(&meeting.directory)
         .file()
         .unwrap()

@@ -270,6 +270,17 @@ pub struct MeetingManifest {
     /// user edited stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes_export_sha256: Option<String>,
+    /// SHA-256 of the notes file about to replace the tracked one, written
+    /// before the replace and cleared once `notes_export_sha256` records it.
+    /// A crash between the two leaves it, so the next write recognises the
+    /// file as Hex's own copy instead of freezing it as externally edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_export_pending: Option<String>,
+    /// Destination path paired with `notes_export_pending` so a crash on the
+    /// first notes write still recovers the exact file instead of creating a
+    /// numbered duplicate next time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_export_pending_path: Option<PathBuf>,
     /// The tracked notes file was deleted outside Hex. Hex forgets its path
     /// and never writes another notes file for this meeting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -565,6 +576,8 @@ pub fn record(
         export_sha256: None,
         notes_export_path: None,
         notes_export_sha256: None,
+        notes_export_pending: None,
+        notes_export_pending_path: None,
         notes_export_removed: false,
         audio_removed_at_ms: None,
         imported: false,
@@ -919,8 +932,8 @@ fn write_tracks(
                 WavSpec {
                     channels: 1,
                     sample_rate: packet.sample_rate,
-                    bits_per_sample: 32,
-                    sample_format: SampleFormat::Float,
+                    bits_per_sample: 16,
+                    sample_format: SampleFormat::Int,
                 },
             )?;
             set_owner_only(&path, false)?;
@@ -946,7 +959,7 @@ fn write_tracks(
                 "meeting source resumed after a gap; padding silence"
             );
             for _ in 0..missing {
-                writer.write_sample(0.0)?;
+                writer.write_sample(0_i16)?;
             }
             track.samples += missing;
         }
@@ -954,7 +967,7 @@ fn write_tracks(
         packet.position = track.samples;
         track.samples += packet.samples.len() as u64;
         for &sample in &packet.samples {
-            writer.write_sample(sample)?;
+            writer.write_sample(pcm16(sample))?;
         }
         rolling.iter_mut().for_each(|feed| feed.offer(&packet));
         live.iter_mut().for_each(|live| live.offer(&packet));
@@ -964,6 +977,13 @@ fn write_tracks(
     finalize_track(directory.join("system.wav"), system)?;
     finalize_track(directory.join("microphone.wav"), microphone)?;
     Ok(stats)
+}
+
+/// A captured sample as the 16-bit PCM Hex keeps a meeting's tracks in: the
+/// same clamp and scale the live speaker track applies (`live::Resample`), so
+/// the stored track and the worker's live track hash alike.
+pub(crate) fn pcm16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
 }
 
 fn finalize_track(path: PathBuf, writer: Option<WavWriter<BufWriter<File>>>) -> Result<()> {
@@ -981,8 +1001,8 @@ fn create_empty_track(path: PathBuf) -> Result<()> {
         WavSpec {
             channels: 1,
             sample_rate: SAMPLE_RATE,
-            bits_per_sample: 32,
-            sample_format: SampleFormat::Float,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
         },
     )?
     .finalize()?;
@@ -1296,7 +1316,7 @@ fn rename_meeting_with(
     }
     if title_changed && !notes_in_progress(&manifest.id) {
         let warning = speakers::notes_warning(directory, &manifest);
-        notes_file::refresh(&mut manifest, warning);
+        notes_file::refresh(&mut manifest, directory, warning);
     }
     write_manifest(directory, &manifest)?;
     match markdown_error {

@@ -138,12 +138,21 @@ pub(super) fn clean_pieces(
     (pieces, kept)
 }
 
-fn unit(vector: &[f32]) -> Vec<f32> {
-    let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
-    vector
+/// `vector` at unit length, the norm taken in f64 so 1e30-scale or
+/// subnormal values neither overflow nor vanish; `None` for a zero or
+/// non-finite one (it was NaN, or 0 for a same-direction voice).
+fn unit(vector: &[f32]) -> Option<Vec<f32>> {
+    let norm = vector
         .iter()
-        .map(|value| if norm > 0.0 { value / norm } else { 0.0 })
-        .collect()
+        .map(|value| f64::from(*value).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    (norm.is_finite() && norm > 0.0).then(|| {
+        vector
+            .iter()
+            .map(|value| (f64::from(*value) / norm) as f32)
+            .collect()
+    })
 }
 
 /// How much clean speech sounds like a voice: its pieces' embeddings
@@ -156,13 +165,13 @@ pub(super) fn pooled_cosine(
 ) -> Option<f32> {
     let mut sum: Option<Vec<f32>> = None;
     for ((start, end), vector) in pieces.iter().zip(vectors) {
-        let Some(vector) = vector else {
+        let Some(vector) = vector.as_deref().and_then(unit) else {
             continue;
         };
         let weight = (end - start) as f32;
         let total = sum.get_or_insert_with(|| vec![0.0; vector.len()]);
         if total.len() == vector.len() {
-            for (total, value) in total.iter_mut().zip(unit(vector)) {
+            for (total, value) in total.iter_mut().zip(vector) {
                 *total += value * weight;
             }
         }
@@ -171,8 +180,9 @@ pub(super) fn pooled_cosine(
     if sum.len() != voice.len() || sum.iter().all(|value| *value == 0.0) {
         return None;
     }
-    let (a, b) = (unit(&sum), unit(voice));
-    Some(a.iter().zip(&b).map(|(x, y)| x * y).sum())
+    let (a, b) = (unit(&sum)?, unit(voice)?);
+    let cosine: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+    Some(cosine.clamp(-1.0, 1.0))
 }
 
 /// The embedder that made some embeddings, and one per span (`None` for a
@@ -191,6 +201,9 @@ pub(super) struct WorkerEmbedder {
     program: PathBuf,
     args: Vec<std::ffi::OsString>,
     load: Option<serde_json::Value>,
+    /// Tried before `load`: the embedder alone (no GPU diarizer). A worker
+    /// that rejects it is replaced by one loaded with `load`.
+    embedder_only: Option<serde_json::Value>,
     worker: Option<Worker>,
 }
 
@@ -204,8 +217,16 @@ impl WorkerEmbedder {
             program,
             args,
             load,
+            embedder_only: None,
             worker: None,
         }
+    }
+
+    /// Loads the embedder alone first (`embedder_only`), falling back to
+    /// `load` when the worker rejects it.
+    pub fn embedder_first(mut self, embedder_only: serde_json::Value) -> Self {
+        self.embedder_only = Some(embedder_only);
+        self
     }
 
     /// `hexspk-worker` with its installed models, when this Hex has both.
@@ -213,11 +234,14 @@ impl WorkerEmbedder {
     pub fn installed() -> Option<Self> {
         let program = super::engine::speaker_worker()?;
         let (diarizer, embedder) = crate::transcription::models::speaker_engine_models()?;
-        Some(Self::new(
-            program,
-            Vec::new(),
-            Some(super::engine::speaker_worker_load(&diarizer, &embedder)),
-        ))
+        Some(
+            Self::new(
+                program,
+                Vec::new(),
+                Some(super::engine::speaker_worker_load(&diarizer, &embedder)),
+            )
+            .embedder_first(super::engine::speaker_worker_load_embedder(&embedder)),
+        )
     }
 }
 
@@ -230,11 +254,29 @@ impl LineEmbedder for WorkerEmbedder {
             Stop::Failed(error) => error,
         };
         if self.worker.is_none() {
-            let mut worker = Worker::spawn(&self.program, &self.args, &gate).map_err(stopped)?;
-            if worker.protocol() != super::engine::PROTOCOL_3 {
-                return Err(eyre!("the speaker worker can't embed speech"));
+            let spawn = || -> color_eyre::Result<Worker> {
+                let worker = Worker::spawn(&self.program, &self.args, &gate).map_err(stopped)?;
+                if worker.protocol() != super::engine::PROTOCOL_3 {
+                    worker.shutdown();
+                    return Err(eyre!("the speaker worker can't embed speech"));
+                }
+                Ok(worker)
+            };
+            let mut worker = spawn()?;
+            let mut loaded = false;
+            if let Some(only) = &self.embedder_only {
+                match worker.load(only, &gate) {
+                    Ok(()) => loaded = true,
+                    Err(Stop::Cancelled) => return Err(eyre!("stopped")),
+                    Err(Stop::Failed(error)) => {
+                        // An older worker: load both models instead.
+                        tracing::debug!(%error, "embedder-only load rejected; loading both");
+                        worker.shutdown();
+                        worker = spawn()?;
+                    }
+                }
             }
-            if let Some(load) = &self.load {
+            if !loaded && let Some(load) = &self.load {
                 worker.load(load, &gate).map_err(stopped)?;
             }
             self.worker = Some(worker);

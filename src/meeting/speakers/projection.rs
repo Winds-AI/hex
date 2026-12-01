@@ -156,6 +156,9 @@ pub struct SpeakerRow {
     /// accept or turn down (`confirm_suggestion`, `reject_suggestion`). Also
     /// set on a remembered speaker, so the guess can be confirmed.
     pub suggested_person: Option<SuggestedPerson>,
+    /// The user cleared its name: it reads numbered, never as a remembered
+    /// person, until they name it again or undo the clear.
+    pub cleared: bool,
 }
 
 /// Where a meeting's speakers stand.
@@ -217,6 +220,10 @@ pub struct Voices {
     /// The notes' `generated_at_ms` and the speakers revision they were
     /// written from, when Hex recorded it.
     pub notes_revision: Option<(u64, u64)>,
+    /// Fingerprint of the remembered people that can change how this
+    /// meeting's voices read now (`people::fingerprint`): `None` when nobody
+    /// is remembered or the meeting has no voice to recognize.
+    pub people_sha256: Option<String>,
     /// Open identity questions: speech the person vouched for as one
     /// speaker's that a run heard in a voice it could not give them without
     /// guessing. They stay until answered, whatever later runs find.
@@ -574,6 +581,7 @@ fn rows(
                 .unwrap_or(Label::Numbered(id)),
             remembered: false,
             suggested_person: None,
+            cleared: replay.cleared.contains(&id),
         })
         .collect()
 }
@@ -771,6 +779,9 @@ pub(super) struct Replay {
     me: Me,
     /// Speakers the user acted on: named, merged, given lines, marked.
     touched: BTreeSet<u32>,
+    /// Speakers whose name the user cleared last: no remembered person is
+    /// put back on them (an Undo of the clear brings the person back).
+    cleared: BTreeSet<u32>,
     /// Speech vouched for as each speaker's (per id, not per person).
     pub(super) vouched: BTreeMap<u32, Vec<Stretch>>,
     /// Of that, what the person said yes to in a question: it picks out a
@@ -821,6 +832,7 @@ impl Replay {
             settled: HashSet::new(),
             me: Me::Default,
             touched: BTreeSet::new(),
+            cleared: BTreeSet::new(),
             vouched: BTreeMap::new(),
             yes: BTreeMap::new(),
             answered: BTreeSet::new(),
@@ -855,8 +867,10 @@ impl Replay {
                     replay.touched.insert(root);
                     if name.is_empty() {
                         replay.names.remove(&root);
+                        replay.cleared.insert(root);
                     } else {
                         replay.names.insert(root, name.clone());
+                        replay.cleared.remove(&root);
                     }
                 }
                 Op::Assign {

@@ -23,6 +23,7 @@ use std::path::Path;
 use color_eyre::eyre::{Result, eyre};
 
 use super::super::{read_manifest, read_ndjson, text_sha256, write_manifest};
+use super::people::PersonProfile;
 use super::store::{self, Loaded, SpeakerFile};
 
 /// How many changes landing during one refresh it catches up on at once.
@@ -32,6 +33,14 @@ enum Written {
     Done,
     /// No export configured, or one the user changed: nothing to write.
     Nothing,
+}
+
+/// Whether the exported Markdown shows `file` as it reads now: its revision,
+/// no write in flight, and the same remembered `people`.
+pub(super) fn current(file: &SpeakerFile, people: &[PersonProfile]) -> bool {
+    file.exported_revision == file.revision
+        && file.export_pending.is_none()
+        && file.exported_people_sha256 == super::people::fingerprint(file, people)
 }
 
 /// Brings the exported Markdown up to the speakers file's revision.
@@ -49,12 +58,14 @@ pub(crate) fn refresh(directory: &Path) {
         let Loaded::Ready(file) = store::load(directory) else {
             return;
         };
-        if file.exported_revision == file.revision && file.export_pending.is_none() {
+        let people = super::people::everyone();
+        if current(&file, &people) {
             return;
         }
+        let fingerprint = super::people::fingerprint(&file, &people);
         let outcome = {
             let _manifest = super::super::hold_manifest();
-            recover(directory, &file).and_then(|()| rewrite(directory, &file))
+            recover(directory, &file).and_then(|()| rewrite(directory, &file, &people))
         };
         let saved = store::update_quietly(directory, |now| {
             match &outcome {
@@ -65,6 +76,7 @@ pub(crate) fn refresh(directory: &Path) {
                     now.export_error = None;
                     if now.revision == file.revision {
                         now.exported_revision = file.revision;
+                        now.exported_people_sha256 = fingerprint.clone();
                     }
                 }
                 Err(error) => now.export_error = Some(error.to_string()),
@@ -111,7 +123,7 @@ fn recover(directory: &Path, file: &SpeakerFile) -> Result<()> {
 
 /// Rewrites the export's transcript section from `file`, holding the
 /// manifest writer lock (the caller does).
-fn rewrite(directory: &Path, file: &SpeakerFile) -> Result<Written> {
+fn rewrite(directory: &Path, file: &SpeakerFile, people: &[PersonProfile]) -> Result<Written> {
     let mut manifest = read_manifest(directory)?;
     let Some(path) = manifest.export_path.clone() else {
         // No export configured: nothing to keep in step.
@@ -129,11 +141,11 @@ fn rewrite(directory: &Path, file: &SpeakerFile) -> Result<Written> {
     let original = fs::read_to_string(&path)
         .map_err(|error| eyre!("could not read {}: {error}", path.display()))?;
     let mut entries = read_ndjson(&directory.join("transcript.ndjson"))?;
-    let voices = super::projection::project(
-        &Loaded::Ready(file.clone()),
-        &mut entries,
-        manifest.imported,
-    );
+    // As every other reader shows it (`speakers::attribute`): with the
+    // remembered people on it.
+    let loaded = Loaded::Ready(file.clone());
+    let mut voices = super::projection::project(&loaded, &mut entries, manifest.imported);
+    super::remember(&mut voices, &loaded, people);
     // Notes written before who said what last changed say so in the file,
     // as every other reader does; their words are never rewritten.
     let warning = manifest.notes.as_ref().and_then(|notes| {
@@ -145,7 +157,7 @@ fn rewrite(directory: &Path, file: &SpeakerFile) -> Result<Written> {
     // own ownership check: while it is still Hex's copy, whatever became of
     // the Markdown. A write that fails keeps the export out of date.
     let notes_file_before = manifest.notes_export_sha256.clone();
-    let notes_file = super::super::notes_file::try_refresh(&mut manifest, warning);
+    let notes_file = super::super::notes_file::try_refresh(&mut manifest, directory, warning);
     let notes_file_written = manifest.notes_export_sha256 != notes_file_before;
     if manifest.export_sha256.as_deref() != Some(text_sha256(original.as_bytes()).as_str()) {
         // The user changed the Markdown: it is theirs now, and stays as it is.

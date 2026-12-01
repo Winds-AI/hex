@@ -14,15 +14,15 @@ use super::super::people::{
 use super::super::store::{self, Loaded, Verdict};
 use super::{Meeting, call};
 
-const EMB: &str = "emb-sha";
+pub(super) const EMB: &str = "emb-sha";
 
 /// A people file of its own for this test's thread, removed after.
-struct PeopleFile {
+pub(super) struct PeopleFile {
     path: PathBuf,
 }
 
 impl PeopleFile {
-    fn new(people: &[PersonProfile]) -> Self {
+    pub(super) fn new(people: &[PersonProfile]) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let directory = std::env::temp_dir().join(format!(
@@ -41,7 +41,11 @@ impl PeopleFile {
         Self { path }
     }
 
-    fn store(&self) -> People {
+    pub(super) fn store_path(&self) -> PathBuf {
+        self.path.clone()
+    }
+
+    pub(super) fn store(&self) -> People {
         People::at(self.path.clone())
     }
 
@@ -76,11 +80,11 @@ fn person(id: &str, name: &str, embedding: &[f32], total_sec: f32) -> PersonProf
     }
 }
 
-fn alice() -> PersonProfile {
+pub(super) fn alice() -> PersonProfile {
     person("a", "Alice", &[1.0, 0.0, 0.0, 0.0], 40.0)
 }
 
-fn bo() -> PersonProfile {
+pub(super) fn bo() -> PersonProfile {
     person("b", "Bo", &[0.0, 1.0, 0.0, 0.0], 40.0)
 }
 
@@ -113,7 +117,7 @@ fn heard(cosines: &[(&str, f32)], embedding_sec: f32) -> VoiceEvidence {
 /// model [`EMB`] that score `seven` and `three` against Alice and Bo (each
 /// a fixed embedding when given none). The engine scores nobody itself:
 /// people are recognized from the stored embeddings alone.
-fn engine(seven: &[(&str, f32)], three: &[(&str, f32)]) -> super::FakeEngine {
+pub(super) fn engine(seven: &[(&str, f32)], three: &[(&str, f32)]) -> super::FakeEngine {
     let mut engine = super::two_voices();
     engine.embedding_model = Some(EMB.into());
     let embedding = |cosines: &[(&str, f32)], otherwise: [f32; 4]| {
@@ -152,7 +156,7 @@ fn engine(seven: &[(&str, f32)], three: &[(&str, f32)]) -> super::FakeEngine {
 }
 
 /// The speaker id lines 1 and 3 of the call read as.
-fn speakers_of(meeting: &Meeting) -> (u32, u32) {
+pub(super) fn speakers_of(meeting: &Meeting) -> (u32, u32) {
     let (entries, _) = meeting.read();
     let id = |index: usize| match entries[index].voice {
         Some(super::super::projection::Voice::Speaker(id)) => id,
@@ -161,22 +165,11 @@ fn speakers_of(meeting: &Meeting) -> (u32, u32) {
     (id(0), id(2))
 }
 
-fn links(meeting: &Meeting) -> Vec<store::PersonLink> {
+pub(super) fn links(meeting: &Meeting) -> Vec<store::PersonLink> {
     match store::load(&meeting.directory) {
         Loaded::Ready(file) => file.people,
         other => panic!("{other:?}"),
     }
-}
-
-#[test]
-fn only_profiles_of_the_engines_embedder_resting_on_enough_speech_are_seeds() {
-    let mut other = bo();
-    other.embedder_sha256 = "another-model".into();
-    let short = person("c", "Cara", &[0.0, 0.0, 1.0, 0.0], 14.0);
-    let seeds = people::seeds(&[alice(), other, short], EMB);
-    assert_eq!(seeds.len(), 1);
-    assert_eq!(seeds[0]["key"], "person:a");
-    assert_eq!(seeds[0]["embedding"][0], 1.0);
 }
 
 #[test]
@@ -570,6 +563,7 @@ fn live_labels_read_remembered_people_too() {
         version: 1,
         frontier_ms: 20_000,
         settled_until_ms: 20_000,
+        heard_ms: None,
         next_number: 3,
         spans: vec![
             super::super::live::LiveSpanOut {
@@ -590,7 +584,6 @@ fn live_labels_read_remembered_people_too() {
             speaker: 1,
             embedding_sec: Some(12.0),
             embedding: Some(toward(&[("a", 0.8)])),
-            seeds: Vec::new(),
         }],
         ..LiveFile::default()
     };
@@ -703,4 +696,159 @@ fn a_remembered_person_keeps_a_four_second_clip_until_forgotten() {
     );
     // An id that isn't Hex's never names a path outside the folder.
     assert_eq!(file.store().clip("../people"), None);
+}
+
+/// CE #4: a non-finite speech length never reaches `people.json` (NaN
+/// survives `clamp` and would save `total_sec: null`, unreadable after).
+#[test]
+fn learning_a_non_finite_length_keeps_people_readable() {
+    let file = PeopleFile::new(&[person("a", "Alice", &[1.0, 0.0], 30.0)]);
+    for sec in [f32::NAN, f32::INFINITY] {
+        let voice = Learned {
+            embedding: vec![0.0, 1.0],
+            sec,
+            model: EMB.into(),
+        };
+        file.store().learn(Who::Person("a"), &voice, 5).unwrap();
+        assert!(file.person("a").total_sec.is_finite());
+    }
+    let bad = Learned {
+        embedding: vec![f32::NAN, 1.0],
+        sec: 5.0,
+        model: EMB.into(),
+    };
+    assert!(file.store().learn(Who::Person("a"), &bad, 6).is_err());
+    assert_eq!(file.store().list().len(), 1, "people.json still parses");
+}
+
+/// CE #4: two remembered people never share a name.
+#[test]
+fn renaming_to_another_persons_name_is_refused() {
+    let file = PeopleFile::new(&[alice(), bo()]);
+    assert!(file.store().rename("a", " BO ").is_err());
+    file.store().rename("a", "alice").unwrap();
+}
+
+/// Notes read the speakers with the people remembered then: renaming,
+/// forgetting or learning a person afterwards makes them out of date for
+/// every reader, and notes from before Hex recorded it stay current where
+/// nobody is recognized.
+#[test]
+fn notes_go_stale_when_the_people_they_read_with_change() {
+    use crate::meeting::query::NotesFreshness;
+    use crate::meeting::{read_manifest, write_manifest};
+    let people = PeopleFile::new(&[alice(), bo()]);
+    let meeting = Meeting::new(&call());
+    meeting.analyze(&mut engine(
+        &[("a", 0.81), ("b", 0.40)],
+        &[("b", 0.66), ("a", 0.45)],
+    ));
+    let write_notes = || {
+        let mut manifest = read_manifest(&meeting.directory).unwrap();
+        let (_, voices) = meeting.read();
+        manifest.notes = Some(crate::meeting::notes::MeetingNotes {
+            title: "Planning".into(),
+            summary: "Alice will send the numbers.".into(),
+            generated_at_ms: 1_760_000_200_000,
+            speakers_revision: Some(voices.revision),
+            people_sha256: voices.people_sha256.clone(),
+            ..Default::default()
+        });
+        write_manifest(&meeting.directory, &manifest).unwrap();
+    };
+    let freshness = || {
+        let (_, voices) = meeting.read();
+        let manifest = read_manifest(&meeting.directory).unwrap();
+        crate::meeting::freshness::notes_freshness(&voices, manifest.notes.as_ref().unwrap())
+    };
+    write_notes();
+    assert!(
+        meeting.read().1.people_sha256.is_some(),
+        "Alice is recognized"
+    );
+    assert_eq!(freshness(), NotesFreshness::Current);
+
+    people.store().rename("a", "Alicia").unwrap();
+    assert_eq!(freshness(), NotesFreshness::Stale, "renamed");
+    write_notes();
+    assert_eq!(freshness(), NotesFreshness::Current, "regenerated");
+
+    let voice = Learned {
+        embedding: vec![0.0, 1.0, 0.0, 0.0],
+        sec: 10.0,
+        model: EMB.into(),
+    };
+    people.store().learn(Who::Person("a"), &voice, 99).unwrap();
+    assert_eq!(freshness(), NotesFreshness::Stale, "learned");
+    write_notes();
+    assert_eq!(freshness(), NotesFreshness::Current);
+
+    people.store().forget("b").unwrap();
+    assert_eq!(freshness(), NotesFreshness::Stale, "forgotten");
+    write_notes();
+    assert_eq!(freshness(), NotesFreshness::Current);
+    // Everybody forgotten: the notes named someone who is gone.
+    people.store().forget("a").unwrap();
+    assert_eq!(freshness(), NotesFreshness::Stale, "nobody left");
+
+    // Notes from before it was recorded, where nobody is recognized: current.
+    let mut manifest = read_manifest(&meeting.directory).unwrap();
+    manifest.notes.as_mut().unwrap().people_sha256 = None;
+    write_manifest(&meeting.directory, &manifest).unwrap();
+    assert_eq!(freshness(), NotesFreshness::Current, "both unrecorded");
+}
+
+/// "Not them" is about a voice: a rerun that numbers the voices otherwise
+/// (too little shared speech to be called the same voice) carries it to the
+/// voice that holds most of that speech, so Hex never offers the person
+/// again; a voice that shares nothing takes its verdict with it.
+#[test]
+fn a_turned_down_person_stays_turned_down_after_a_rerun_renumbers_the_voices() {
+    use crate::meeting::speakers::tests::span;
+    let _people = PeopleFile::new(&[alice(), bo()]);
+    let meeting = Meeting::new(&call());
+    meeting.analyze(&mut engine(&[("a", 0.81), ("b", 0.40)], &[("b", 0.20)]));
+    let (seven, _) = speakers_of(&meeting);
+    super::super::reject_in(&meeting.directory, seven).unwrap();
+    assert_eq!(links(&meeting)[0].speaker, seven);
+    assert_eq!(links(&meeting)[0].verdict, Verdict::Rejected);
+    let (_, before) = meeting.read();
+    assert!(before.speaker(seven).unwrap().name.is_none());
+
+    // The rerun hears the voice that spoke lines 1 and 4 in only 0.8 s of
+    // each (0.4 of its old speech): not the same voice by shared time, so
+    // it gets a number of its own.
+    let mut again = engine(&[("a", 0.81), ("b", 0.40)], &[("b", 0.20)]);
+    again.system = vec![
+        span(0, 800, 5),
+        span(4_000, 6_000, 3),
+        span(10_000, 10_800, 5),
+    ];
+    again.voices[0].voice = 5;
+    again.extra.voices[0].voice = 5;
+    meeting.analyze(&mut again);
+
+    let (renumbered, _) = speakers_of(&meeting);
+    assert_ne!(renumbered, seven, "the rerun numbers the voice otherwise");
+    let kept = links(&meeting);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].speaker, renumbered);
+    assert_eq!(kept[0].person, "a");
+    assert_eq!(kept[0].verdict, Verdict::Rejected);
+    let (_, voices) = meeting.read();
+    let row = voices.speaker(renumbered).unwrap();
+    assert_eq!(row.name, None, "she is not read as Alice again");
+    assert!(
+        row.suggested_person.is_none(),
+        "nor offered: {:?}",
+        row.suggested_person
+    );
+
+    // A voice the rerun shares no speech with takes its verdict with it.
+    let mut elsewhere = engine(&[("a", 0.81), ("b", 0.40)], &[("b", 0.20)]);
+    elsewhere.system = vec![span(7_000, 9_000, 8), span(14_000, 15_000, 9)];
+    elsewhere.voices[0].voice = 8;
+    elsewhere.extra.voices[0].voice = 8;
+    meeting.analyze(&mut elsewhere);
+    assert!(links(&meeting).is_empty(), "{:?}", links(&meeting));
 }

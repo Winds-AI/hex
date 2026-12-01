@@ -427,16 +427,16 @@ fn a_merge_back_the_other_way_is_refused_and_the_file_stays_readable() {
     meeting.fix(Fix::Undo).unwrap();
     assert_eq!(meeting.labels(), ["Speaker 1", "Speaker 2"]);
     // The history the round-2 build accepted, written straight to disk as
-    // that build wrote it (format 2).
+    // that build wrote it.
     let Loaded::Ready(mut file) = store::load(&meeting.directory) else {
         panic!()
     };
-    file.schema_version = 2;
     for correction in &mut file.corrections {
         correction.heard.clear();
     }
     for (from, into) in [(1, 2), (2, 1)] {
         file.corrections.push(store::Correction {
+            id: 0,
             at_ms: 0,
             op: store::Op::Merge {
                 from,
@@ -445,10 +445,10 @@ fn a_merge_back_the_other_way_is_refused_and_the_file_stays_readable() {
             },
             heard: Vec::new(),
             against: None,
-            legacy: false,
             raised: Vec::new(),
         });
     }
+    store::vouch_by_analysis(&mut file);
     std::fs::write(
         meeting.directory.join(store::FILE),
         serde_json::to_vec(&file).unwrap(),

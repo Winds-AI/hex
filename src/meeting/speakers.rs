@@ -100,7 +100,13 @@ pub(crate) fn notes_warning(
         _ => None,
     });
     let freshness = match seen {
-        Some(seen) if seen == file.revision => super::freshness::NotesFreshness::Current,
+        Some(seen) if seen == file.revision => {
+            if notes.people_sha256 == people::fingerprint(file, &people::everyone()) {
+                super::freshness::NotesFreshness::Current
+            } else {
+                super::freshness::NotesFreshness::Stale
+            }
+        }
         Some(_) => super::freshness::NotesFreshness::Stale,
         None if file.revision == 0 => super::freshness::NotesFreshness::Current,
         None => super::freshness::NotesFreshness::Unknown,
@@ -119,10 +125,11 @@ pub fn attribute(directory: &Path, imported: bool, entries: &mut [TranscriptEntr
 }
 
 /// Puts the remembered `people` on a meeting's projected `voices`.
-fn remember(voices: &mut Voices, loaded: &store::Loaded, people: &[PersonProfile]) {
+pub(super) fn remember(voices: &mut Voices, loaded: &store::Loaded, people: &[PersonProfile]) {
     let Some(file) = loaded.file().filter(|_| !people.is_empty()) else {
         return;
     };
+    voices.people_sha256 = people::fingerprint(file, people);
     let embedder = file
         .analysis
         .as_ref()
@@ -207,15 +214,41 @@ pub(crate) fn use_people_file_in_tests(path: Option<std::path::PathBuf>) {
 }
 
 /// Renames a remembered person: every meeting that recognizes them reads
-/// the new name (a name the user typed in a meeting stays as typed).
+/// the new name (a name the user typed in a meeting stays as typed), and
+/// stale exports are refreshed so Markdown stays in sync.
 pub fn rename_person(id: &str, name: &str) -> color_eyre::Result<()> {
-    people::People::here()?.rename(id, name)
+    people::People::here()?.rename(id, name)?;
+    refresh_people_exports();
+    Ok(())
 }
 
 /// Forgets a remembered person and their voice: no meeting recognizes
-/// them any more (names the user typed in a meeting stay).
+/// them any more (names the user typed in a meeting stay), and stale exports
+/// are refreshed so Markdown stays in sync.
 pub fn forget_person(id: &str) -> color_eyre::Result<()> {
-    people::People::here()?.forget(id)
+    people::People::here()?.forget(id)?;
+    refresh_people_exports();
+    Ok(())
+}
+
+/// Refreshes any finished meeting's export whose remembered-people view went
+/// stale after a profile rename or forget.
+fn refresh_people_exports() {
+    let Ok(root) = super::root() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let directory = entry.path();
+        if !directory.join(store::FILE).is_file() {
+            continue;
+        }
+        if !exported(&directory) {
+            export::refresh(&directory);
+        }
+    }
 }
 
 /// Accepts the remembered person `speaker` of the meeting in `directory`
@@ -369,7 +402,7 @@ pub fn sample_clip(directory: &Path, stretches: &[Stretch]) -> Result<SampleClip
 
 /// Whether the exported Markdown shows the speakers as they are now.
 pub(crate) fn exported(directory: &Path) -> bool {
-    store::load(directory).file().is_some_and(|file| {
-        file.exported_revision == file.revision && file.export_pending.is_none()
-    })
+    store::load(directory)
+        .file()
+        .is_some_and(|file| export::current(file, &people::everyone()))
 }
