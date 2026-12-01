@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 
 use color_eyre::eyre::Result;
 
-use super::{ActiveRecording, ControllerEvent, meeting, start_notes};
+use super::{ActiveRecording, ControllerEvent, meeting};
 
 /// An audio file being transcribed on a worker thread.
 pub(super) struct ImportWorker {
@@ -89,9 +89,7 @@ pub(super) fn poll_import(
                 return;
             }
             tracing::info!(meeting = manifest.id, "imported audio was transcribed");
-            if meeting::notes_wanted() {
-                start_notes(manifest.id, events);
-            }
+            super::after_publication(manifest.id, events);
         }
         Ok(Ok(manifest)) => {
             tracing::info!(

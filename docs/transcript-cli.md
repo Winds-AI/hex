@@ -88,6 +88,24 @@ The default and `--md` return full Markdown with metadata, stored notes, and
 speaker turns. `--json` returns transcript entries with relative millisecond
 offsets. No notes or transcripts are generated.
 
+With Labs › Speakers in meetings (`labs.meeting_speakers`), a meeting whose
+voices were told apart labels its turns `Speaker 1`, `Speaker 2`, … or the
+names given in the Meetings pane instead of `Them`, and marks lines whose
+speaker isn't known `Speaker unclear` or `Overlapping speech`, in Markdown,
+search passages, subtitles (a name is escaped for VTT and can't break a cue),
+and MCP. JSON keeps every field as it was and adds, only for such meetings,
+`speaker_state` (`state`: `ready`, `needs_refresh`, `ignored`, `none`, or
+`live` while the meeting records and until its after-call pass publishes, when
+the labels are the provisional live ones, with `live_stopped` once live labels
+stopped for the call; `revision`, `to_check`, and `engine` or `error` when
+known; whether a run is going is known only inside the running Hex, whose pane
+shows it), a
+`speakers` list (`id`, `label`, `name`, `source`, `lines`, `me`), and on each
+attributed entry an `attribution` (`state`: `speaker`, `unclear`, or
+`overlap`; `label`; `provenance`: `model`, `inferred`, or `user`; `speaker`;
+and `candidates` for an unsure line), so the version stays 1. The `speaker`
+filter still means the microphone (You) or system audio (Them).
+
 `--from` and `--to` limit `show` to part of the meeting, with either output.
 They take offsets into the meeting as `mm:ss` (minutes may exceed 59, as in
 `113:03`), `h:mm:ss`, or seconds (`90`, `1.14`, `90s`, `1.5m`), rounded to the
@@ -161,7 +179,17 @@ path too. The plural `meetings` commands are available in release builds.
 asks the running Hex to move the meeting's exported Markdown and its recording
 folder to the Trash, as the pane's Delete does, and refuses while the meeting
 still records, transcribes, writes notes, or waits for its final transcript
-([cli.md](cli.md#commands)). Everything above only reads.
+([cli.md](cli.md#commands)). `meetings speakers <id>` (Labs › Speakers in
+meetings) lists a meeting's speakers and the lines worth checking (`--json`:
+`speakers`, `to_check` with each line as `system:<start_ms>-<end_ms>` and its
+candidates, `undo`, `revision`, `error`); its subcommands write
+through the running Hex, as the pane's corrections do: `rename <n> <name>`,
+`clear-name <n>`, `assign <n|new> --line <line>…`, `merge <from> <into>`
+(same person), `split <n> --line <line>…` (to a new speaker), `me <n|none>`,
+`undo`, and `analyze` (Tell speakers apart, keeping every correction). A
+correction is checked against what the meeting shows now and refused with the
+code `meeting-speakers` when it doesn't fit. Everything else above only
+reads.
 
 ## JSON version 1
 

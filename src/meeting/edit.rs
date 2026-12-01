@@ -139,7 +139,12 @@ pub(super) fn delete_in(
     // manifest and claiming it would otherwise be lost to the manifest
     // written below, with a stale export hash and its fields gone.
     let _claim = InProgress::claim(id).ok_or(EditRefusal::Notes)?;
+    // The whole read, change, and write holds the manifest writer lock, so
+    // a rename (or the speakers export) meanwhile is never written over.
+    // Released before the claim, whose release may refresh the export.
+    let _manifest = super::hold_manifest();
     let mut manifest = read_manifest(&directory).map_err(EditError::Failed)?;
+    super::speakers::recognize_export(&directory, &mut manifest);
     match meeting_is_active(&directory) {
         Some(false) => {}
         Some(true) => return Err(EditRefusal::from(refusal_for(manifest.status)).into()),
@@ -169,20 +174,20 @@ pub(super) fn delete_in(
     manifest.provisional_title = None;
     manifest.chapters.clear();
     manifest.chapters_refined = false;
+    manifest.chapters_speakers_revision = None;
 
     // The cleared manifest goes down first: a crash before the transcript
     // rewrite leaves notes that mention nothing the transcript no longer has,
     // never notes that describe deleted lines.
     write_manifest(&directory, &manifest).map_err(EditError::Failed)?;
     remove_from_rolling(&directory, keys).map_err(EditError::Failed)?;
-    super::publish_transcript_files(&directory, &display_title(&manifest), &entries)
-        .map_err(EditError::Failed)?;
+    super::publish_transcript_files(&directory, &manifest, &entries).map_err(EditError::Failed)?;
 
     let had_export = manifest
         .export_path
         .as_ref()
         .is_some_and(|path| path.exists());
-    match super::notes::rewrite_export_transcript(&mut manifest, &entries) {
+    match super::notes::rewrite_export_transcript(&directory, &mut manifest, &entries) {
         Ok(()) => {
             if had_export {
                 manifest.export_error = None;
@@ -201,7 +206,8 @@ pub(super) fn delete_in(
             crate::app_settings::meeting_descriptive_filenames(),
         );
     }
-    notes_file::refresh(&mut manifest);
+    let warning = super::speakers::notes_warning(&directory, &manifest);
+    notes_file::refresh(&mut manifest, warning);
     write_manifest(&directory, &manifest).map_err(EditError::Failed)?;
     tracing::info!(meeting = manifest.id, removed, "deleted transcript lines");
     Ok(removed)
@@ -392,6 +398,7 @@ mod tests {
         let mut prompts = Vec::new();
         let summary = crate::meeting::notes::summarize_with_calendar(
             &entries,
+            &crate::meeting::Voices::none(false),
             None,
             &[],
             12_000,

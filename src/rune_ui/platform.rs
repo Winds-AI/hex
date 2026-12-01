@@ -642,6 +642,33 @@ pub(super) enum MeetingRequest {
         id: String,
         title: String,
     },
+    /// A correction to a meeting's speakers (Labs › Speakers in meetings).
+    Speakers {
+        id: String,
+        fix: crate::meeting::speakers::Fix,
+    },
+    /// Accept the remembered person a meeting's speaker is offered as.
+    ConfirmPerson {
+        id: String,
+        speaker: u32,
+    },
+    /// Turn down the remembered person a meeting's speaker is offered as.
+    RejectPerson {
+        id: String,
+        speaker: u32,
+    },
+    /// Rename a remembered person (People, by their id).
+    RenamePerson {
+        id: String,
+        name: String,
+    },
+    /// Forget a remembered person and their saved voice.
+    ForgetPerson(String),
+    /// Tell an older meeting's speakers apart from its kept audio.
+    TellSpeakersApart(String),
+    /// Stop telling a meeting's speakers apart (or take it out of the
+    /// queue); what it had stays.
+    StopSpeakers(String),
     Trash(String),
     Summarize(String),
     Reveal(crate::meeting::RevealTarget),

@@ -93,6 +93,13 @@ url_scheme=hex
 /usr/libexec/PlistBuddy -c "Set :CFBundleURLTypes:0:CFBundleURLSchemes:0 $url_scheme" "$bundle/Contents/Info.plist"
 # The helper mirrors a cabled iPhone as a camera; macOS asks on Hex's behalf.
 plutil -replace NSCameraUsageDescription -string "Hex mirrors and records a cabled iPhone's screen for a capture." "$bundle/Contents/Info.plist"
+# Command Line Tools have no `actool`: with HEX_ICON_FROM=<dir holding a compiled
+# AppIcon.icns and Assets.car, e.g. an installed Hex.app/Contents/Resources>
+# the compiled icon is copied instead of compiled from app/AppIcon.icon.
+if [ -n "${HEX_ICON_FROM:-}" ]; then
+  mkdir -p "$icon_output"
+  cp "$HEX_ICON_FROM/AppIcon.icns" "$HEX_ICON_FROM/Assets.car" "$bundle/Contents/Resources/"
+else
 rm -rf "$icon_output"
 mkdir -p "$icon_output"
 xcrun actool "$root/app/AppIcon.icon" \
@@ -106,6 +113,7 @@ xcrun actool "$root/app/AppIcon.icon" \
   --warnings \
   --notices >&2
 cp "$icon_output/AppIcon.icns" "$icon_output/Assets.car" "$bundle/Contents/Resources/"
+fi
 
 sign "$bundle/Contents/Library/HexMicrophone.driver"
 # Hex runs it only to decode the capture's movie, which needs no

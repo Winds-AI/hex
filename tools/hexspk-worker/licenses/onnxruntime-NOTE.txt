@@ -1,0 +1,3 @@
+onnxruntime 1.28.2 (bundled inside the sherpa-onnx 2.0.3 shared library package).
+Licence: MIT, per PyPI project metadata (pypi.org/pypi/onnxruntime/json, license = "MIT License", checked 2026-11-25).
+The full licence text could not be fetched: github.com/microsoft/onnxruntime returned HTTP 404 on 2026-11-25.

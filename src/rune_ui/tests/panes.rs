@@ -4175,3 +4175,502 @@ fn a_finger_pans_the_transcript_and_taps_the_sidebar() {
     settle(&mut rt);
     assert!(rt.find("lede").is_some(), "the tap opened Labs");
 }
+
+/// Labs › Speakers in meetings: the corrections the pane asks for.
+fn speaker_fixes(rt: &Runtime<Ui>) -> Vec<crate::meeting::speakers::Fix> {
+    asked(rt)
+        .iter()
+        .filter_map(|request| match request {
+            PlatformRequest::Meeting(MeetingRequest::Speakers { id, fix }) => {
+                assert_eq!(id, "preview-notes");
+                Some(fix.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_turns_name_asks_who_said_it_and_gives_it_to_a_new_speaker() {
+    use crate::meeting::speakers::{Fix, Target};
+    let mut rt = runtime("meetings-speakers", false, PANE_SIZE);
+    scroll_into_view(&mut rt, "turn7", "meeting-transcript");
+    assert!(
+        texts_under(&rt, "turn7")
+            .iter()
+            .any(|text| text == "Speaker unclear"),
+        "an unclear turn says so instead of guessing"
+    );
+    tap(&mut rt, "turn-speaker7-trigger/name");
+    assert_eq!(rt.state.open, Some(Menu::TurnSpeaker(7)));
+    let new = menu_item(&rt, "turn-speaker7", "New speaker");
+    tap(&mut rt, &new);
+    let entries = rt.state.meetings.meeting("preview-notes").unwrap().turns()[7]
+        .entries
+        .clone();
+    assert_eq!(
+        speaker_fixes(&rt),
+        [Fix::Assign {
+            lines: entries,
+            to: Target::New
+        }]
+    );
+    assert_eq!(rt.state.open, None);
+}
+
+#[test]
+fn a_speakers_popover_merges_it_into_another_and_undo_takes_a_correction_back() {
+    use crate::meeting::speakers::Fix;
+    let mut rt = runtime("meetings-speakers", false, PANE_SIZE);
+    scroll_into_view(&mut rt, "speaker2", "meeting-transcript");
+    tap(&mut rt, "speaker2");
+    assert_eq!(rt.state.open, Some(Menu::SpeakerActions(2)));
+    assert!(texts(&rt).iter().any(|text| text == "Same person as"));
+    tap(&mut rt, "merge1");
+    assert_eq!(speaker_fixes(&rt), [Fix::Merge { from: 2, into: 1 }]);
+    // The fixture's name is a correction too, so Undo is there for it.
+    tap(&mut rt, "speakers-undo");
+    assert_eq!(
+        speaker_fixes(&rt),
+        [Fix::Merge { from: 2, into: 1 }, Fix::Undo]
+    );
+}
+
+/// The speakers scene's meeting as `fixture_with` builds it.
+fn speakers_scene(
+    heard: impl Fn(usize, &crate::meeting::TranscriptEntry) -> Option<crate::meeting::speakers::Heard>,
+) -> Runtime<Ui> {
+    let mut rt = runtime("meetings-speakers", false, PANE_SIZE);
+    rt.state.meetings = crate::rune_ui::meetings::speakers::fixture_with(heard, &[]);
+    refresh(&mut rt);
+    rt
+}
+
+#[test]
+fn a_meeting_with_no_decided_speaker_still_offers_who_said_this_and_counts_what_to_check() {
+    use crate::meeting::speakers::{Fix, Heard, Target};
+    let mut rt = speakers_scene(|_, entry| {
+        (entry.source == crate::meeting::MeetingSource::System).then_some(Heard::Unclear(1, 2))
+    });
+    assert!(rt.find("speaker-list").is_none(), "no decided speaker");
+    assert!(
+        rt.find("speakers-to-check").is_some(),
+        "the uncertainty is shown even with no speaker rows"
+    );
+    tap(&mut rt, "turn-speaker0-trigger/name");
+    assert_eq!(rt.state.open, Some(Menu::TurnSpeaker(0)));
+    // The voices it may be are offered, then New speaker.
+    let first = menu_item(&rt, "turn-speaker0", "Speaker 1");
+    tap(&mut rt, &first);
+    let entries = rt.state.meetings.meeting("preview-notes").unwrap().turns()[0]
+        .entries
+        .clone();
+    assert_eq!(
+        speaker_fixes(&rt),
+        [Fix::Assign {
+            lines: entries.clone(),
+            to: Target::Speaker(1)
+        }]
+    );
+    tap(&mut rt, "turn-speaker0-trigger/name");
+    let new = menu_item(&rt, "turn-speaker0", "New speaker");
+    tap(&mut rt, &new);
+    assert_eq!(
+        speaker_fixes(&rt)[1],
+        Fix::Assign {
+            lines: entries,
+            to: Target::New
+        }
+    );
+}
+
+#[test]
+fn a_meeting_never_told_apart_takes_its_first_speaker_from_a_turns_name() {
+    use crate::meeting::speakers::{Fix, Target};
+    let mut rt = speakers_scene(|_, _| None);
+    assert!(rt.find("speakers").is_none(), "nothing to list yet");
+    tap(&mut rt, "turn-speaker0-trigger/name");
+    let new = menu_item(&rt, "turn-speaker0", "New speaker");
+    tap(&mut rt, &new);
+    assert!(matches!(
+        speaker_fixes(&rt).as_slice(),
+        [Fix::Assign {
+            to: Target::New,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn with_the_lab_off_saved_speakers_read_but_offer_no_corrections() {
+    let mut rt = runtime("meetings-speakers", false, PANE_SIZE);
+    rt.state.settings.labs.meeting_speakers = false;
+    refresh(&mut rt);
+    assert!(
+        texts(&rt).iter().any(|text| text == "Priya"),
+        "saved names stay readable"
+    );
+    assert!(
+        rt.find("turn-speaker0-trigger").is_none(),
+        "no Who said this?"
+    );
+    assert!(rt.find("speakers-undo").is_none());
+    assert!(rt.find("speaker-save").is_none());
+    assert!(rt.find("suggestion-yes").is_none(), "no ✓ for a suggestion");
+    assert!(rt.find("meeting-select-lines").is_none());
+}
+
+#[test]
+fn a_running_analysis_keeps_the_speakers_correctable_and_can_be_stopped() {
+    let mut rt = runtime("meetings-speakers", false, PANE_SIZE);
+    if let Some(meeting) = rt
+        .state
+        .meetings
+        .meetings
+        .iter_mut()
+        .find(|meeting| meeting.id == "preview-notes")
+    {
+        meeting.speakers_running = true;
+        meeting.speakers_progress = Some(42);
+    }
+    refresh(&mut rt);
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|text| text == "Telling the speakers apart… 42%"),
+        "{:?}",
+        texts(&rt)
+    );
+    assert!(rt.find("speaker-list").is_some(), "the rows stay");
+    assert!(rt.find("speakers-undo").is_some(), "and Undo");
+    tap(&mut rt, "speakers-stop");
+    assert!(asked(&rt).iter().any(|request| matches!(
+        request,
+        PlatformRequest::Meeting(MeetingRequest::StopSpeakers(id)) if id == "preview-notes"
+    )));
+}
+
+#[test]
+fn one_line_of_a_turn_that_coalesced_two_peoples_lines_can_be_given_alone() {
+    use crate::meeting::speakers::{Fix, Target};
+    let mut rt = runtime("meetings-speakers", false, PANE_SIZE);
+    // The first turn covers two published lines (two people, one voice).
+    let (first, second) = {
+        let meeting = rt
+            .state
+            .meetings
+            .meetings
+            .iter_mut()
+            .find(|meeting| meeting.id == "preview-notes")
+            .unwrap();
+        let crate::rune_ui::meetings::Transcript::Loaded(turns) = &mut meeting.transcript else {
+            panic!("loaded");
+        };
+        let key = turns[0].entries[0];
+        let first = crate::meeting::TranscriptEntryKey {
+            end_ms: key.start_ms + 400,
+            ..key
+        };
+        let second = crate::meeting::TranscriptEntryKey {
+            start_ms: key.start_ms + 500,
+            ..key
+        };
+        turns[0].entries = vec![first, second];
+        turns[0].texts = vec!["Ana's sentence.".into(), "Bob's answer.".into()];
+        turns[0].text = "Ana's sentence. Bob's answer.".into();
+        (first, second)
+    };
+    refresh(&mut rt);
+    tap(&mut rt, "meeting-select-lines");
+    assert!(
+        texts_under(&rt, "select-turn1")
+            .iter()
+            .any(|text| text == "Bob's answer."),
+        "each line of the turn is its own row"
+    );
+    tap(&mut rt, "select-turn1");
+    tap(&mut rt, "meeting-give-lines");
+    let new = menu_item(&rt, "selection-speaker", "New speaker");
+    tap(&mut rt, &new);
+    assert_eq!(
+        speaker_fixes(&rt),
+        [Fix::Assign {
+            lines: vec![second],
+            to: Target::New
+        }],
+        "the first line ({first:?}) stays where it was"
+    );
+}
+
+#[test]
+fn selected_lines_go_to_a_speaker_without_the_delete_lab() {
+    use crate::meeting::speakers::{Fix, Target};
+    let mut rt = runtime("meetings-speakers", false, PANE_SIZE);
+    assert!(!rt.state.settings.labs.transcript_edits);
+    tap(&mut rt, "meeting-select-lines");
+    tap(&mut rt, "select-turn0");
+    assert!(
+        rt.find("meeting-delete-lines").is_none(),
+        "deleting needs its own lab"
+    );
+    tap(&mut rt, "meeting-give-lines");
+    let priya = menu_item(&rt, "selection-speaker", "Priya");
+    tap(&mut rt, &priya);
+    let entries = rt.state.meetings.meeting("preview-notes").unwrap().turns()[0]
+        .entries
+        .clone();
+    assert_eq!(
+        speaker_fixes(&rt),
+        [Fix::Assign {
+            lines: entries,
+            to: Target::Speaker(2)
+        }]
+    );
+    assert!(
+        !rt.state.meetings.selection.active(),
+        "giving ends the selection"
+    );
+}
+
+/// Labs › Speakers in meetings: an identity question gives the person what
+/// they need to answer it (a sample of that voice, where it speaks with a
+/// link into the transcript, how many questions there are and the next
+/// one), and says "Audio no longer kept" once the audio has expired while
+/// still offering the context. A line given to someone that the
+/// transcript changed can be given again or let go.
+#[test]
+fn an_identity_question_offers_a_sample_its_lines_and_the_next_question() {
+    use crate::meeting::speakers::{Fix, LineRef, Orphan, ReviewItem, Stretch};
+    use crate::meeting::{Label, MeetingSource};
+    let mut rt = runtime("meetings-speakers", false, PANE_SIZE);
+    let line = {
+        let meeting = rt
+            .state
+            .meetings
+            .meetings
+            .iter_mut()
+            .find(|meeting| meeting.id == "preview-notes")
+            .unwrap();
+        let line = meeting.turns()[1].entries[0];
+        meeting.voices.review = vec![ReviewItem {
+            question: 7,
+            kind: crate::meeting::speakers::QuestionKind::Voice,
+            speaker: 1,
+            label: Label::Named("Priya".into()),
+            candidate: Some((2, Label::Numbered(2))),
+            sample: vec![Stretch {
+                source: line.source,
+                start_ms: line.start_ms,
+                end_ms: line.start_ms + 3_000,
+            }],
+            lines: vec![line],
+        }];
+        meeting.voices.orphans = vec![Orphan {
+            line: LineRef {
+                source: MeetingSource::System,
+                start_ms: line.start_ms,
+                end_ms: line.end_ms,
+                text: "0123456789abcdef".into(),
+            },
+            words: Some("We ship on Friday".into()),
+            speaker: 1,
+            label: Label::Named("Priya".into()),
+            now: vec![line],
+        }];
+        line
+    };
+    let _ = line;
+    refresh(&mut rt);
+    let shown = texts(&rt);
+    assert!(
+        shown.iter().any(|text| text == "Question 1 of 2"),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|text| text == "Play sample (3 s)"),
+        "{shown:?}"
+    );
+    assert!(
+        rt.find("context0").is_some(),
+        "a line where the voice speaks"
+    );
+    assert!(rt.find("next-question").is_some());
+    assert!(
+        !shown.iter().any(|text| text.contains("We ship on Friday")),
+        "one question at a time: {shown:?}"
+    );
+    tap(&mut rt, "same");
+    assert!(asked(&rt).iter().any(|request| matches!(
+        request,
+        PlatformRequest::Meeting(MeetingRequest::Speakers {
+            fix: Fix::Answer {
+                question: 7,
+                yes: true
+            },
+            ..
+        })
+    )));
+    tap(&mut rt, "next-question");
+    let shown = texts(&rt);
+    assert!(
+        shown.iter().any(|text| text == "Question 2 of 2"),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|text| text.contains("We ship on Friday")),
+        "the orphaned line's words: {shown:?}"
+    );
+    tap(&mut rt, "let-go");
+    assert!(asked(&rt).iter().any(|request| matches!(
+        request,
+        PlatformRequest::Meeting(MeetingRequest::Speakers {
+            fix: Fix::Settle { lines, .. },
+            ..
+        }) if lines.is_empty()
+    )));
+    // The audio expired: no sample, the context stays.
+    if let Some(meeting) = rt
+        .state
+        .meetings
+        .meetings
+        .iter_mut()
+        .find(|meeting| meeting.id == "preview-notes")
+    {
+        meeting.audio_kept = false;
+    }
+    tap(&mut rt, "previous-question");
+    refresh(&mut rt);
+    let shown = texts(&rt);
+    assert!(
+        shown.iter().any(|text| text == "Audio no longer kept"),
+        "{shown:?}"
+    );
+    assert!(rt.find("play-sample").is_none());
+    assert!(rt.find("context0").is_some());
+}
+
+/// The third review's F6: a hundred open questions are never rendered
+/// inline. The pane shows how many there are and one question at a time,
+/// with Previous and Next in place, and "Keep what I confirmed" closes
+/// exactly the questions shown (one undoable correction).
+#[test]
+fn a_hundred_questions_show_one_at_a_time_with_a_way_out_for_all() {
+    use crate::meeting::Label;
+    use crate::meeting::speakers::{Fix, QuestionKind, ReviewItem, Stretch};
+    let mut rt = runtime("meetings-speakers", false, PANE_SIZE);
+    {
+        let meeting = rt
+            .state
+            .meetings
+            .meetings
+            .iter_mut()
+            .find(|meeting| meeting.id == "preview-notes")
+            .unwrap();
+        let line = meeting.turns()[1].entries[0];
+        meeting.voices.review = (1..=103)
+            .map(|question| ReviewItem {
+                question,
+                kind: if question % 10 == 0 {
+                    QuestionKind::Unheard
+                } else {
+                    QuestionKind::Voice
+                },
+                speaker: 1,
+                label: Label::Named("Priya".into()),
+                candidate: (question % 10 != 0).then_some((2, Label::Numbered(2))),
+                sample: vec![Stretch {
+                    source: line.source,
+                    start_ms: line.start_ms,
+                    end_ms: line.start_ms + 3_000,
+                }],
+                lines: vec![line],
+            })
+            .collect();
+    }
+    refresh(&mut rt);
+    let shown = texts(&rt);
+    assert!(
+        shown
+            .iter()
+            .any(|text| text == "103 questions about who said what"),
+        "{shown:?}"
+    );
+    assert_eq!(
+        shown
+            .iter()
+            .filter(|text| text.starts_with("Question "))
+            .count(),
+        1,
+        "one question rendered: {shown:?}"
+    );
+    assert!(shown.iter().any(|text| text == "Question 1 of 103"));
+    tap(&mut rt, "previous-question");
+    assert!(texts(&rt).iter().any(|text| text == "Question 103 of 103"));
+    tap(&mut rt, "next-question");
+    tap(&mut rt, "next-question");
+    assert!(texts(&rt).iter().any(|text| text == "Question 2 of 103"));
+    tap(&mut rt, "keep-confirmed");
+    assert!(asked(&rt).iter().any(|request| matches!(
+        request,
+        PlatformRequest::Meeting(MeetingRequest::Speakers {
+            fix: Fix::Resolve { questions },
+            ..
+        }) if questions.len() == 103 && questions[0] == 1 && questions[102] == 103
+    )));
+}
+
+/// Labs › Speakers in meetings during a call: live labels read Speaker N
+/// with one note that they can change, nothing is named or fixed, and once
+/// live labels stop the live edge says they finish after the call.
+#[test]
+fn live_labels_show_one_note_offer_no_corrections_and_say_when_they_stop() {
+    use crate::meeting::speakers::{Heard, State};
+    use crate::rune_ui::meetings::Status;
+    let mut rt = speakers_scene(|_, entry| {
+        (entry.source == crate::meeting::MeetingSource::System).then_some(Heard::Speaker(1))
+    });
+    let live = |rt: &mut Runtime<Ui>, stopped: Option<&str>| {
+        if let Some(meeting) = rt
+            .state
+            .meetings
+            .meetings
+            .iter_mut()
+            .find(|meeting| meeting.id == "preview-notes")
+        {
+            meeting.status = Status::Recording;
+            meeting.voices.state = State::Live {
+                stopped: stopped.map(str::to_string),
+            };
+            meeting.voices.writable = false;
+        }
+        refresh(rt);
+    };
+    live(&mut rt, None);
+    assert!(
+        rt.find("speakers-live").is_some(),
+        "the note above the transcript"
+    );
+    assert!(
+        rt.find("speaker-list").is_none(),
+        "no speaker rows to rename during the call"
+    );
+    assert!(
+        rt.find("turn-speaker0-trigger").is_none(),
+        "a turn's name is plain text"
+    );
+    assert!(texts(&rt).iter().any(|text| text == "Speaker 1"));
+    assert!(rt.find("speakers-live-stopped").is_none());
+    live(&mut rt, Some("Speaker labels will finish after the call"));
+    assert!(
+        rt.find("speakers-live-stopped").is_some(),
+        "said at the live edge"
+    );
+    assert_eq!(
+        texts(&rt)
+            .iter()
+            .filter(|text| *text == "Speaker labels will finish after the call.")
+            .count(),
+        1,
+        "said once"
+    );
+}

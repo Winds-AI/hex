@@ -57,11 +57,12 @@ pub(super) const NOTES_START: &str = "<!-- hex:notes -->";
 pub(super) const NOTES_END: &str = "<!-- /hex:notes -->";
 
 const NOTES_INSTRUCTIONS: &str = "You title and summarize meeting transcripts. Each line starts \
-with a timestamp and a speaker label: You is the person who recorded the meeting, and Them is \
-one or more other participants. A long meeting is excerpted, and […] marks skipped parts. Write \
-one short, specific title for the whole meeting and a summary of at most two short sentences \
-on the main topics and outcomes. Use only what the transcript says; never invent names, dates, \
-or numbers. You MUST write the title and summary in the language spoken in the transcript, even \
+with a timestamp and a speaker label: You is the person who recorded the meeting, Them is one \
+or more other participants, any other label (Speaker 1, Speaker 2, or a name) is one participant, \
+and Speaker unclear or Overlapping speech mark lines whose speaker is not known. A long \
+meeting is excerpted, and […] marks skipped parts. Write one short, specific title for the \
+whole meeting and a summary of at most two short sentences on the main topics and outcomes. Use \
+only what the transcript says; never invent names, dates, or numbers. You MUST write the title and summary in the language spoken in the transcript, even \
 though these instructions are in English; never translate them.";
 
 const TITLE_INSTRUCTIONS: &str = "You name meetings from the first part of their transcript. \
@@ -91,6 +92,12 @@ pub struct MeetingNotes {
     /// before Hex recorded it have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_by: Option<NotesWriter>,
+    /// The speakers revision (Labs › Speakers in meetings) the notes were
+    /// written from, saved in the same write as the notes, so a correction
+    /// afterwards shows them as out of date to every reader. Notes written
+    /// before Hex recorded it have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speakers_revision: Option<u64>,
 }
 
 impl MeetingNotes {
@@ -134,13 +141,13 @@ pub(super) fn excerpt_budget(context_tokens: usize, cap: usize) -> usize {
 
 /// Coalesced turns as `[mm:ss] You: text` lines, split at word boundaries
 /// so no line exceeds `LINE_CHARS`.
-fn transcript_lines(entries: &[TranscriptEntry]) -> Vec<String> {
+fn transcript_lines(entries: &[TranscriptEntry], voices: &crate::meeting::Voices) -> Vec<String> {
     let mut lines = Vec::new();
     for turn in coalesce_transcript(entries.iter().cloned()) {
         let prefix = format!(
             "[{}] {}: ",
             format_duration(turn.start_ms),
-            turn.source.label()
+            voices.label_of(&turn)
         );
         let mut line = prefix.clone();
         for word in turn.text.split_whitespace() {
@@ -168,8 +175,12 @@ pub(super) struct Excerpt {
 /// The whole transcript when it fits in `max_chars`; otherwise the opening,
 /// evenly spaced passages from the middle, and the ending, with `[…]` where
 /// lines were skipped.
-pub(super) fn excerpt(entries: &[TranscriptEntry], max_chars: usize) -> Excerpt {
-    let lines = transcript_lines(entries);
+pub(super) fn excerpt(
+    entries: &[TranscriptEntry],
+    voices: &crate::meeting::Voices,
+    max_chars: usize,
+) -> Excerpt {
+    let lines = transcript_lines(entries, voices);
     let size = |range: std::ops::Range<usize>| -> usize {
         lines[range.clone()].iter().map(String::len).sum::<usize>() + range.len().saturating_sub(1)
     };
@@ -253,7 +264,15 @@ pub(super) fn summarize_entries(
     deadline: Instant,
     generate: impl FnMut(&str, &str, Duration) -> Result<GeneratedNotes, GenerationError>,
 ) -> Result<Option<Summary>> {
-    summarize_with_calendar(entries, None, &[], max_chars, deadline, generate)
+    summarize_with_calendar(
+        entries,
+        &crate::meeting::Voices::none(false),
+        None,
+        &[],
+        max_chars,
+        deadline,
+        generate,
+    )
 }
 
 /// The published lines a summary is generated from, read fresh so an edit
@@ -304,6 +323,7 @@ fn calendar_preamble(calendar: Option<&super::MeetingCalendar>) -> String {
 /// context. Both count against the excerpt budget.
 pub(super) fn summarize_with_calendar(
     entries: &[TranscriptEntry],
+    voices: &crate::meeting::Voices,
     calendar: Option<&super::MeetingCalendar>,
     terms: &[String],
     max_chars: usize,
@@ -318,7 +338,7 @@ pub(super) fn summarize_with_calendar(
     let mut max_chars = max_chars.saturating_sub(preamble.len()).max(1);
     let mut calls = 0;
     loop {
-        let excerpt = excerpt(entries, max_chars);
+        let excerpt = excerpt(entries, voices, max_chars);
         if excerpt.text.is_empty() {
             return Ok(None);
         }
@@ -404,6 +424,7 @@ impl MeetingNotes {
             excerpt_chars: summary.excerpt_chars,
             transcript_chars: summary.transcript_chars,
             written_by: summary.notes.written_by,
+            speakers_revision: None,
         }
     }
 }
@@ -656,7 +677,8 @@ pub(super) fn provisional_title(
     timeout: Duration,
     generate: impl FnOnce(&str, &str, Duration) -> Result<String, GenerationError>,
 ) -> Result<String> {
-    let excerpt = excerpt(entries, max_chars);
+    // A title is made while recording, before any speakers.
+    let excerpt = excerpt(entries, &crate::meeting::Voices::none(false), max_chars);
     if excerpt.text.is_empty() {
         return Err(eyre!("the transcript has no speech yet"));
     }
@@ -749,6 +771,80 @@ pub(super) fn retitle_markdown_file(
     })
 }
 
+/// Replaces the exported file's `## Transcript` section, which runs to its
+/// end, with `section`. Only a file that is still the copy Hex wrote is
+/// rewritten: the user's edits to a transcript are never overwritten.
+pub(super) fn replace_transcript_section(
+    path: &Path,
+    written: &mut Option<String>,
+    section: &str,
+) -> Result<()> {
+    let original =
+        fs::read_to_string(path).wrap_err_with(|| format!("could not read {}", path.display()))?;
+    if written.as_deref() != Some(super::text_sha256(original.as_bytes()).as_str()) {
+        return Err(eyre!("the Markdown changed since Hex wrote it"));
+    }
+    rewrite_markdown_file(path, written, |markdown| {
+        apply_transcript_section(markdown, section)
+    })
+}
+
+/// Marks (or unmarks) the notes block of an exported Markdown file as out
+/// of date with who said what: a quoted warning right under its heading,
+/// the notes' own words untouched. A file without Hex's notes block is left
+/// as it is.
+pub(super) fn mark_notes_block(markdown: &str, warning: Option<&str>) -> String {
+    let (Some(start), Some(end)) = (markdown.find(NOTES_START), markdown.find(NOTES_END)) else {
+        return markdown.to_string();
+    };
+    if end < start {
+        return markdown.to_string();
+    }
+    let block = &markdown[start..end];
+    let mut kept: Vec<&str> = Vec::new();
+    let mut lines = block.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with(STALE_MARK) {
+            // Our own warning and the blank line after it.
+            if lines.peek().is_some_and(|next| next.trim().is_empty()) {
+                lines.next();
+            }
+            continue;
+        }
+        kept.push(line);
+    }
+    let mut out = String::with_capacity(markdown.len() + 256);
+    out.push_str(&markdown[..start]);
+    let mut marked = warning.is_none();
+    for line in kept {
+        out.push_str(line);
+        if !marked && line.trim_end() == "## Summary" {
+            out.push('\n');
+            out.push_str(STALE_MARK);
+            out.push_str(warning.unwrap_or_default());
+            out.push('\n');
+            marked = true;
+        }
+    }
+    out.push_str(&markdown[end..]);
+    out
+}
+
+/// How the exported notes' out-of-date warning starts, so Hex finds its own.
+const STALE_MARK: &str = "> ⚠ ";
+
+pub(super) fn apply_transcript_section(markdown: &str, section: &str) -> String {
+    let start = if markdown.starts_with("## Transcript\n") {
+        Some(0)
+    } else {
+        markdown.find("\n## Transcript\n").map(|at| at + 1)
+    };
+    match start {
+        Some(start) => format!("{}{section}", &markdown[..start]),
+        None => markdown.to_string(),
+    }
+}
+
 /// Applies the notes to the exported file in place; the caller renames it
 /// to the new title when Descriptive meeting file names is on.
 fn update_markdown_file(
@@ -796,6 +892,7 @@ fn apply_notes_to_export(
 /// is left alone. The transcript edit clears notes and chapters first, so
 /// the new document has none of their old text.
 pub(super) fn rewrite_export_transcript(
+    directory: &Path,
     manifest: &mut MeetingManifest,
     entries: &[TranscriptEntry],
 ) -> Result<()> {
@@ -807,7 +904,9 @@ pub(super) fn rewrite_export_transcript(
     if manifest.export_sha256.as_deref() != Some(super::text_sha256(original.as_bytes()).as_str()) {
         return Ok(());
     }
-    let rendered = super::markdown::render_document(manifest, entries);
+    let mut entries = entries.to_vec();
+    let voices = super::speakers::attribute(directory, manifest.imported, &mut entries);
+    let rendered = super::markdown::render_named_document(manifest, &entries, &voices);
     rewrite_markdown_file(&path, &mut manifest.export_sha256, |_| rendered)?;
     Ok(())
 }
@@ -853,6 +952,33 @@ fn rewrite_markdown_file(
 }
 
 static IN_PROGRESS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Meetings whose speakers export was refused while they were held, by id,
+/// with their folder: refreshed when the holder lets go.
+static EXPORT_WANTED: Mutex<std::collections::BTreeMap<String, std::path::PathBuf>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Asks for the speakers export of `directory` to be refreshed once
+/// meeting `id` is no longer held (`InProgress`'s drop); if it was let go
+/// meanwhile, refreshes now.
+pub(super) fn refresh_export_when_free(id: &str, directory: &Path) {
+    EXPORT_WANTED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(id.to_string(), directory.to_path_buf());
+    if !notes_in_progress(id) {
+        drain_export(id);
+    }
+}
+
+fn drain_export(id: &str) {
+    let wanted = EXPORT_WANTED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(id);
+    if let Some(directory) = wanted {
+        super::speakers::refresh_export(&directory);
+    }
+}
 
 pub(super) struct InProgress(String);
 
@@ -874,6 +1000,8 @@ impl Drop for InProgress {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&self.0);
+        // A speakers export refused while this held the meeting.
+        drain_export(&self.0);
     }
 }
 
@@ -934,7 +1062,9 @@ fn summarize_with(
     if manifest.status != MeetingStatus::Complete {
         return Err(eyre!("only completed meetings can be summarized"));
     }
-    let entries = summary_entries(directory)?;
+    let mut entries = summary_entries(directory)?;
+    // The notes read who said what the way every reader does.
+    let voices = super::speakers::attribute(directory, manifest.imported, &mut entries);
     if !has_speech(&entries) {
         tracing::info!(
             meeting = id,
@@ -963,6 +1093,7 @@ fn summarize_with(
     let started = Instant::now();
     let result = summarize_with_calendar(
         &entries,
+        &voices,
         manifest.calendar.as_ref(),
         &terms,
         excerpt_budget(generator::context_tokens(), FINAL_EXCERPT_CHARS),
@@ -972,7 +1103,10 @@ fn summarize_with(
             generate(instructions, prompt, timeout)
         },
     );
-    // Re-read so concurrent manifest updates are not lost.
+    // Re-read so concurrent manifest updates are not lost, and hold the
+    // manifest writer lock from here to the write, so a rename meanwhile
+    // is not written over either.
+    let _manifest = super::hold_manifest();
     let mut manifest = read_manifest(directory)?;
     match result {
         Ok(Some(summary)) => {
@@ -985,7 +1119,13 @@ fn summarize_with(
                 "generated meeting notes"
             );
             let previous_title = display_title(&manifest);
-            manifest.notes = Some(MeetingNotes::from_summary(summary, started.elapsed()));
+            super::speakers::recognize_export(directory, &mut manifest);
+            let mut notes = MeetingNotes::from_summary(summary, started.elapsed());
+            // Which speakers these notes saw, in the same write as the
+            // notes: a correction afterwards shows them as out of date
+            // instead of silently contradicting them.
+            notes.speakers_revision = Some(voices.revision);
+            manifest.notes = Some(notes);
             manifest.notes_error = None;
             let title = display_title(&manifest);
             if let Err(error) = apply_notes_to_export(
@@ -1040,6 +1180,7 @@ pub(super) fn entries_from_markdown(markdown: &str) -> Vec<TranscriptEntry> {
             });
         if let Some((source, start_ms)) = header {
             entries.push(TranscriptEntry {
+                voice: None,
                 source,
                 start_ms,
                 end_ms: start_ms,
@@ -1166,6 +1307,7 @@ mod tests {
 
     fn entry(source: MeetingSource, start_ms: u64, text: &str) -> TranscriptEntry {
         TranscriptEntry {
+            voice: None,
             source,
             start_ms,
             end_ms: start_ms + 1_000,
@@ -1275,6 +1417,7 @@ mod tests {
         let mut prompts = Vec::new();
         summarize_with_calendar(
             &conversation(2),
+            &crate::meeting::Voices::none(false),
             Some(&calendar),
             &[],
             FINAL_EXCERPT_CHARS,
@@ -1301,6 +1444,7 @@ mod tests {
         let mut prompts = Vec::new();
         summarize_with_calendar(
             &conversation(2),
+            &crate::meeting::Voices::none(false),
             Some(&calendar),
             &terms,
             FINAL_EXCERPT_CHARS,
@@ -1320,6 +1464,7 @@ mod tests {
         let mut without = Vec::new();
         summarize_with_calendar(
             &conversation(2),
+            &crate::meeting::Voices::none(false),
             None,
             &[],
             FINAL_EXCERPT_CHARS,
@@ -1341,6 +1486,7 @@ mod tests {
         for terms in [&[][..], &terms[..]] {
             let summary = summarize_with_calendar(
                 &entries,
+                &crate::meeting::Voices::none(false),
                 None,
                 terms,
                 budget,
@@ -1358,7 +1504,7 @@ mod tests {
     #[test]
     fn long_meetings_are_excerpted_from_the_opening_middle_and_ending() {
         let entries = conversation(400);
-        let excerpt = excerpt(&entries, 12_000);
+        let excerpt = excerpt(&entries, &crate::meeting::Voices::none(false), 12_000);
         assert!(excerpt.text.len() < excerpt.transcript_chars);
         assert!(excerpt.text.len() <= 12_000, "{}", excerpt.text.len());
         let lines = excerpt.text.lines().collect::<Vec<_>>();
@@ -1379,7 +1525,7 @@ mod tests {
         assert!(turns.iter().any(|turn| (200..300).contains(turn)));
         assert!(lines.iter().filter(|line| **line == GAP_MARKER).count() >= 3);
 
-        let whole = super::excerpt(&entries[..3], 4_000);
+        let whole = super::excerpt(&entries[..3], &crate::meeting::Voices::none(false), 4_000);
         assert_eq!(whole.text.len(), whole.transcript_chars);
         assert_eq!(whole.text.lines().count(), 3);
     }
@@ -1390,7 +1536,7 @@ mod tests {
             entry(MeetingSource::Microphone, 0, "Hello there."),
             entry(MeetingSource::System, 5_000, &"word ".repeat(400)),
         ];
-        let lines = transcript_lines(&entries);
+        let lines = transcript_lines(&entries, &crate::meeting::Voices::none(false));
         assert_eq!(lines[0], "[00:00] You: Hello there.");
         assert!(lines.len() > 2);
         assert!(lines.iter().all(|line| line.len() <= LINE_CHARS));
@@ -1754,12 +1900,14 @@ mod tests {
             entries,
             [
                 TranscriptEntry {
+                    voice: None,
                     source: MeetingSource::Microphone,
                     start_ms: 1_000,
                     end_ms: 4_000,
                     text: "Hi.".into()
                 },
                 TranscriptEntry {
+                    voice: None,
                     source: MeetingSource::System,
                     start_ms: 4_000,
                     end_ms: 4_400,

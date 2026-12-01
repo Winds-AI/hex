@@ -799,6 +799,64 @@ pub(super) const SCENES: &[Scene] = &[
         ui.meetings = meetings::MeetingsPane::chapters_fixture();
         ui.pane = Pane::Meetings;
     }),
+    ("meetings-speakers", |ui| {
+        *ui = mac_fixture();
+        ui.settings.labs.meeting_speakers = true;
+        ui.meetings = meetings::speakers::fixture();
+        ui.pane = Pane::Meetings;
+    }),
+    ("meetings-speaker-menu", |ui| {
+        *ui = mac_fixture();
+        ui.settings.labs.meeting_speakers = true;
+        ui.meetings = meetings::speakers::fixture();
+        ui.open = Some(Menu::SpeakerActions(2));
+        ui.pane = Pane::Meetings;
+    }),
+    ("meetings-speaker-turn", |ui| {
+        *ui = mac_fixture();
+        ui.settings.labs.meeting_speakers = true;
+        ui.meetings = meetings::speakers::fixture();
+        ui.open = Some(Menu::TurnSpeaker(0));
+        ui.pane = Pane::Meetings;
+    }),
+    ("meetings-speaker-give", |ui| {
+        *ui = mac_fixture();
+        ui.settings.labs.meeting_speakers = true;
+        ui.meetings = meetings::speakers::fixture();
+        let keys = ui
+            .meetings
+            .meeting("preview-notes")
+            .map(|meeting| {
+                meeting
+                    .turns()
+                    .iter()
+                    .filter(|turn| !turn.mine)
+                    .take(2)
+                    .flat_map(|turn| turn.entries.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        ui.meetings.selection.select_lines(&keys);
+        ui.open = Some(Menu::SelectionSpeaker);
+        ui.pane = Pane::Meetings;
+    }),
+    ("meetings-speaker-rename", |ui| {
+        *ui = mac_fixture();
+        ui.settings.labs.meeting_speakers = true;
+        ui.meetings = meetings::speakers::fixture();
+        ui.meetings.renaming_speaker = Some(("preview-notes".into(), 1));
+        ui.meetings.speaker_name = TextEdit::new("Alex");
+        ui.meetings.remember_voice = true;
+        ui.open = Some(Menu::SpeakerActions(1));
+        ui.pane = Pane::Meetings;
+    }),
+    ("meetings-people", |ui| {
+        *ui = mac_fixture();
+        ui.settings.labs.meeting_speakers = true;
+        ui.meetings = meetings::speakers::fixture();
+        ui.meetings.view = meetings::View::People;
+        ui.pane = Pane::Meetings;
+    }),
     ("meetings-audio-off", |ui| {
         *ui = mac_fixture();
         ui.platform.system_audio = false;
@@ -930,6 +988,10 @@ pub(super) const SCENES: &[Scene] = &[
     ("mac-labs-search", |ui| {
         labs_with_some_on(ui);
         ui.lab_store.search = rune::TextEdit::new("paste".to_string());
+    }),
+    ("mac-labs-meeting-speakers", |ui| {
+        labs_with_some_on(ui);
+        ui.lab_store.search = rune::TextEdit::new("speakers".to_string());
     }),
     // A lab's own settings on its card while it's on.
     ("mac-labs-settings", |ui| {

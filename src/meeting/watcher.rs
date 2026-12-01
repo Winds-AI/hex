@@ -27,6 +27,7 @@ use call_switch::{
     disarm_call_stop_unless_watching, watching_call_switch, withdraw_call_switch_stop,
 };
 use import::{ImportWorker, poll_import, start_import};
+pub(super) use publication::{after_publication, start_notes};
 
 mod call_end;
 mod call_switch;
@@ -55,6 +56,7 @@ pub(crate) enum ControllerCommand {
     /// back (Labs › Mute the microphone while recording, macOS).
     SetMicrophoneMuted(bool),
     Summarize(String),
+    TellSpeakersApart(String),
     /// Record a calendar meeting from its reminder, first opening its call
     /// link when `join`.
     RecordMeeting {
@@ -146,6 +148,9 @@ pub(crate) enum ControllerEvent {
     },
     NotesProgress(String),
     NotesFinished(Box<meeting::MeetingManifest>),
+    /// A meeting's speakers were told apart, or why not (Labs › Speakers in
+    /// meetings).
+    SpeakersFinished(Box<meeting::MeetingManifest>),
 }
 
 struct ActiveRecording {
@@ -261,6 +266,8 @@ pub(crate) fn controller_loop(
     let mut browser = BrowserWatch::new(ContextSnapshot::capture_for_meeting);
     let mut pending_finals = PendingFinals::new();
     let mut expiry = MeetingExpiry::default();
+    // Exported Markdown whose speaker labels were put off before a quit.
+    meeting::speakers::refresh_exports();
     tracing::info!("meeting watcher started");
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -280,6 +287,7 @@ pub(crate) fn controller_loop(
                 }
                 MeetingRequest::Stop => ControllerCommand::Stop,
                 MeetingRequest::Summarize(id) => ControllerCommand::Summarize(id),
+                MeetingRequest::TellSpeakersApart(id) => ControllerCommand::TellSpeakersApart(id),
                 MeetingRequest::Import(path) => ControllerCommand::Import(path),
                 MeetingRequest::DeleteTranscript { id, entries } => {
                     ControllerCommand::DeleteTranscript { id, entries }
@@ -304,6 +312,9 @@ pub(crate) fn controller_loop(
         reminders.poll(enabled, recording.is_some(), &events);
         pending_finals.poll(enabled, recording.is_some(), &events);
         expiry.poll();
+        if enabled && crate::labs::meeting_speakers() {
+            meeting::speakers::prepare();
+        }
 
         // Meetings off: detection never runs, so a remembered switch must not
         // outlive the setting and start a call when it comes back.
@@ -558,6 +569,7 @@ fn handle_command(
             }
         }
         ControllerCommand::Summarize(id) => start_notes(id, events),
+        ControllerCommand::TellSpeakersApart(id) => publication::tell_apart(id, events),
         ControllerCommand::OfferTimedOut(id) => detector.offer_timed_out(id),
         ControllerCommand::Dismiss | ControllerCommand::Record(..) => {}
     }
@@ -1460,21 +1472,6 @@ fn detect_meeting(
         );
     }
     Ok(detection)
-}
-
-/// Writes notes on a background thread; the UI refreshes from the manifest
-/// whether generation succeeds or fails.
-pub(super) fn start_notes(id: String, events: &SyncSender<ControllerEvent>) {
-    let finished = events.clone();
-    let pending = id.clone();
-    if meeting::spawn_summary(id.clone(), move |result| {
-        let _ = finished.send(match result {
-            Ok(manifest) => ControllerEvent::NotesFinished(Box::new(manifest)),
-            Err(_) => ControllerEvent::NotesProgress(pending),
-        });
-    }) {
-        let _ = events.send(ControllerEvent::NotesProgress(id));
-    }
 }
 
 #[cfg(debug_assertions)]

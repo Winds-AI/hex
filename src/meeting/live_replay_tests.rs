@@ -254,6 +254,7 @@ fn meeting_live_replay() {
         title_source: None,
         chapters: Vec::new(),
         chapters_refined: false,
+        chapters_speakers_revision: None,
         retention_applies: false,
         export_sha256: None,
         notes_export_path: None,
@@ -503,7 +504,7 @@ impl Pipeline {
         let feed = rolling.feed();
         let writer = {
             let directory = directory.to_path_buf();
-            thread::spawn(move || write_tracks(&directory, receiver, feed))
+            thread::spawn(move || write_tracks(&directory, receiver, feed, None))
         };
         Self { writer, rolling }
     }

@@ -102,6 +102,7 @@ impl Feature {
             Self::MeetingIndicatorDisplay => "Indicator on any display",
             Self::MeetingAudioSource => "Choose meeting audio",
             Self::MiddleMouseDictation => "Middle mouse dictation",
+            Self::MeetingSpeakers => "Speakers in meetings",
         }
     }
 
@@ -378,6 +379,9 @@ impl Feature {
             }
             Self::MiddleMouseDictation => {
                 "Hold the middle mouse button for half a second to start dictating hands-free, and again to finish. Escape cancels"
+            }
+            Self::MeetingSpeakers => {
+                "After a meeting, tell the voices on the call and at your microphone apart on this computer and label their lines Speaker 1, Speaker 2, and so on, or unclear when it can't tell. Name and fix them in each meeting. Downloads a 140 MB speaker model"
             }
         }
     }

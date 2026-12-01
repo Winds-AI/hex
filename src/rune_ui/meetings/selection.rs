@@ -96,8 +96,9 @@ impl Selection {
         self.delete_armed = false;
     }
 
-    /// Every selected turn's lines, for the one request that removes them.
-    fn keys(&self) -> Vec<TranscriptEntryKey> {
+    /// Every selected turn's lines, for the one request that removes them
+    /// or gives them to a speaker.
+    pub(super) fn keys(&self) -> Vec<TranscriptEntryKey> {
         self.turns.iter().flatten().copied().collect()
     }
 
@@ -135,7 +136,7 @@ pub(super) fn action(p: Paint) -> El {
 
 /// The count, what deleting removes besides the lines, and Delete with its
 /// one confirmation.
-pub(super) fn bar(ui: &Ui, p: Paint, meeting: &Meeting) -> El {
+pub(super) fn bar(ui: &Ui, p: Paint, meeting: &Meeting, layer: &mut Vec<El>) -> El {
     let selection = &ui.meetings.selection;
     let count = selection.len();
     let count_text = count.to_string();
@@ -166,7 +167,31 @@ pub(super) fn bar(ui: &Ui, p: Paint, meeting: &Meeting) -> El {
                 |ui: &mut Ui, _| ui.meetings.selection.delete_armed = false,
             ));
     } else {
-        if selection.len() > 0 {
+        // Labs › Speakers in meetings: Assign speaker gives every selected
+        // line to one speaker, or splits them off to a new one, at once.
+        if selection.len() > 0 && super::speakers::correctable(ui, meeting) {
+            let menu = super::speakers::give_menu(
+                ui,
+                p,
+                meeting,
+                "selection-speaker".into(),
+                ui.open == Some(super::super::Menu::SelectionSpeaker),
+                selection.keys(),
+                None,
+            );
+            let trigger = button(
+                p,
+                "meeting-give-lines",
+                tr("Assign speaker…"),
+                ButtonKind::Secondary,
+                |ui: &mut Ui, _| {
+                    let menu = super::super::Menu::SelectionSpeaker;
+                    ui.open = (ui.open != Some(menu)).then_some(menu);
+                },
+            );
+            actions = actions.child(menu.trigger(trigger).build(p.k, layer));
+        }
+        if selection.len() > 0 && deletes(ui) {
             actions = actions.child(button(
                 p,
                 "meeting-delete-lines",
@@ -201,21 +226,27 @@ pub(super) fn bar(ui: &Ui, p: Paint, meeting: &Meeting) -> El {
             .color(p.text()),
         )
         .children(
-            (meeting.summary.is_some() || !meeting.chapters.is_empty()).then(|| {
-                text(tr(
+            (deletes(ui) && (meeting.summary.is_some() || !meeting.chapters.is_empty())).then(
+                || {
+                    text(tr(
                     "Its summary and chapters will be removed. Summarize again for a fresh one.",
                 ))
                 .key("hint")
                 .font(DESCRIPTION)
                 .color(p.muted())
                 .wrap()
-            }),
+                },
+            ),
         )
         .children((selection.len() == 0).then(|| {
-            text(tr("Select the lines to delete."))
-                .key("empty-hint")
-                .font(DESCRIPTION)
-                .color(p.faint())
+            text(if deletes(ui) {
+                tr("Select the lines to delete.")
+            } else {
+                tr("Select the lines to give to a speaker.")
+            })
+            .key("empty-hint")
+            .font(DESCRIPTION)
+            .color(p.faint())
         }))
         .child(actions)
 }
@@ -238,9 +269,31 @@ fn confirm(ui: &mut Ui, id: &str) {
     }
 }
 
+/// The rows a turn shows in selection mode: one per published line when it
+/// coalesced several (each with its own words and time), else the turn.
+pub(super) fn parts(turn: &Turn) -> Vec<Turn> {
+    if turn.entries.len() < 2 || turn.texts.len() != turn.entries.len() {
+        return vec![turn.clone()];
+    }
+    turn.entries
+        .iter()
+        .zip(&turn.texts)
+        .enumerate()
+        .map(|(index, (key, text))| Turn {
+            mine: turn.mine,
+            voice: turn.voice,
+            start_ms: key.start_ms,
+            text: text.clone(),
+            pause_before_ms: turn.pause_before_ms.filter(|_| index == 0),
+            entries: vec![*key],
+            texts: vec![text.clone()],
+        })
+        .collect()
+}
+
 /// One turn in selection mode: a check column and the turn itself, pressed
 /// as a whole. Adjacent entries under the turn go together.
-pub(super) fn turn_row(p: Paint, index: usize, turn: &Turn, imported: bool, selected: bool) -> El {
+pub(super) fn turn_row(p: Paint, index: usize, turn: &Turn, label: &str, selected: bool) -> El {
     let box_icon = rune::icon(if selected { &CHECKED_BOX } else { &EMPTY_BOX }, 14.0)
         .key("check")
         .color(if selected { p.accent() } else { p.faint() })
@@ -251,11 +304,17 @@ pub(super) fn turn_row(p: Paint, index: usize, turn: &Turn, imported: bool, sele
         .gap(0.0)
         .grow(1.0)
         .shrink()
-        .children(super::turn_line(p, index, turn, imported));
+        .children(super::turn_line(
+            p,
+            index,
+            turn,
+            super::speakers::plain_name(p, label.to_string()),
+            None,
+        ));
     let mut line = row()
         .key(format!("select-turn{index}"))
         .role("checkbox")
-        .label(if turn.mine { tr("You") } else { tr("Them") })
+        .label(label)
         .description(turn.text.clone())
         .checked(selected)
         .gap(8.0)
@@ -287,4 +346,10 @@ pub(super) fn turn_row(p: Paint, index: usize, turn: &Turn, imported: bool, sele
         }
         ui.meetings.selection.toggle(&release);
     })
+}
+
+/// Labs › Delete transcript lines is on, so the bar deletes too.
+fn deletes(ui: &Ui) -> bool {
+    crate::labs::Feature::TranscriptEdits.on(&ui.settings)
+        && crate::labs::Feature::TranscriptEdits.managed().is_none()
 }

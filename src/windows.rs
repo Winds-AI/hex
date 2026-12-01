@@ -53,6 +53,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Labs › Speakers in meetings: Hex's speaker engine as the child
+    /// process the app talks to over stdin and stdout.
+    #[command(name = "speaker-worker", hide = true)]
+    SpeakerWorker,
     #[command(flatten)]
     Control(crate::control::cli::ControlCli),
     /// Open the native Windows application.
@@ -155,6 +159,11 @@ pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
         hidden: false,
         rune_args: Vec::new(),
     });
+    // Labs › Speakers in meetings: a child of the running Hex, with no log,
+    // lock, or app of its own.
+    if let Command::SpeakerWorker = command {
+        return crate::meeting::speakers::serve_worker();
+    }
     // Control and read commands talk to the running Hex or read files: no
     // log, lock, or Hex of their own.
     if let Command::Control(command) = command {
@@ -241,7 +250,7 @@ pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
             speed,
             selection,
         } => stream_bench(&wav, speed, &selection.resolve()?),
-        Command::Control(_) => unreachable!("handled before logging"),
+        Command::Control(_) | Command::SpeakerWorker => unreachable!("handled before logging"),
     }
 }
 

@@ -18,12 +18,13 @@ use serde::de::DeserializeOwned;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
+pub use super::freshness::{NotesFreshness, notes_freshness, stale_notes_warning};
 use super::transcript::{RollingLine, RollingView};
 use super::turn::{TurnOptions, coalesce_with_options};
 use super::{
-    Chapter, MeetingManifest, MeetingSource, MeetingStatus, TranscriptEntry, chapter_entries,
-    coalesce_transcript, display_title, format_duration, notes_markdown, recovered_status,
-    section_markdown, speaker_label, transcript_markdown,
+    Chapter, MeetingManifest, MeetingSource, MeetingStatus, TranscriptEntry, Voices,
+    chapter_entries, coalesce_transcript, display_title, format_duration, notes_markdown,
+    recovered_status, speaker_label, transcript_markdown,
 };
 use crate::dictation::vocabulary::VocabularyEntry;
 
@@ -63,6 +64,9 @@ pub struct Meeting {
     pub in_progress: bool,
     pub source: TranscriptSource,
     pub entries: Vec<TranscriptEntry>,
+    /// Who said each line (Labs › Speakers in meetings); the entries carry
+    /// their voices. A transcript never told apart reads You and Them.
+    pub voices: Voices,
     pub warnings: Vec<String>,
     passages: Vec<Passage>,
 }
@@ -123,7 +127,8 @@ impl Meeting {
                 .map_or_else(|| self.duration_ms(now_ms), |next| next.start_ms)
                 .max(chapters[index].start_ms),
             entries: chapter_entries(&self.entries, chapters, index),
-            imported: self.manifest.imported,
+            voices: &self.voices,
+            warning: self.chapters_stale_warning(),
         })
     }
 
@@ -144,6 +149,30 @@ impl Meeting {
     }
 
     fn participants(&self) -> String {
+        // Told apart (Labs › Speakers in meetings): each speaker by name.
+        if !self.voices.speakers().is_empty() {
+            let mut names: Vec<String> = Vec::new();
+            if !self.manifest.imported
+                && !self.voices.speakers().iter().any(|speaker| speaker.me)
+                && self
+                    .entries
+                    .iter()
+                    .any(|entry| entry.source == MeetingSource::Microphone && entry.voice.is_none())
+            {
+                names.push("You".into());
+            }
+            names.extend(
+                self.voices
+                    .speakers()
+                    .iter()
+                    .map(|speaker| speaker.label.english()),
+            );
+            let names = names.join(", ");
+            return match self.manifest.app.as_deref() {
+                Some(app) => format!("{names} ({app})"),
+                None => names,
+            };
+        }
         if self.manifest.imported {
             return "Speaker".into();
         }
@@ -170,7 +199,9 @@ pub struct ChapterView<'a> {
     pub chapter: &'a Chapter,
     pub end_ms: u64,
     pub entries: Vec<TranscriptEntry>,
-    pub imported: bool,
+    pub voices: &'a Voices,
+    /// Why its summary may no longer match who said what, when it may not.
+    pub warning: Option<&'static str>,
 }
 
 impl ChapterView<'_> {
@@ -180,11 +211,6 @@ impl ChapterView<'_> {
             format_duration(self.chapter.start_ms),
             format_duration(self.end_ms)
         )
-    }
-
-    /// `## title`, its one line, and its turns, for copying one section.
-    pub fn markdown(&self) -> String {
-        section_markdown(self.chapter, &self.entries, self.imported)
     }
 }
 
@@ -206,6 +232,8 @@ enum PassageKind {
 }
 
 struct Passage {
+    /// Who said it: "You", "Them", a told-apart speaker, or "Notes".
+    label: String,
     kind: PassageKind,
     start_ms: u64,
     text: String,
@@ -226,8 +254,13 @@ impl Passage {
         for token in &tokens {
             *frequencies.entry(token.stem.clone()).or_insert(0) += 1;
         }
+        let label = match kind {
+            PassageKind::Speech(source) => speaker_label(source, false),
+            PassageKind::Notes => "Notes",
+        };
         Self {
             kind,
+            label: label.into(),
             start_ms,
             text,
             tokens,
@@ -235,11 +268,8 @@ impl Passage {
         }
     }
 
-    fn speaker(&self, imported: bool) -> &'static str {
-        match self.kind {
-            PassageKind::Speech(source) => speaker_label(source, imported),
-            PassageKind::Notes => "Notes",
-        }
+    fn speaker(&self) -> &str {
+        &self.label
     }
 }
 
@@ -249,8 +279,10 @@ struct Fingerprint {
     in_progress: bool,
 }
 
-const FINGERPRINT_FILES: [&str; 5] = [
+const FINGERPRINT_FILES: [&str; 7] = [
     "manifest.json",
+    super::speakers::FILE,
+    super::speakers::LIVE_FILE,
     super::transcript::ERROR_FILE,
     "transcript.ndjson",
     "transcript.md",
@@ -406,10 +438,10 @@ impl Library {
                 meeting.status_label(),
                 meeting.source.label(),
                 meeting.participants(),
-                if meeting.manifest.notes.is_some() {
-                    "yes"
-                } else {
-                    "no"
+                match meeting.notes_freshness() {
+                    Some(NotesFreshness::Current) => "yes",
+                    Some(_) => "yes (out of date)",
+                    None => "no",
                 }
             );
             for warning in &meeting.warnings {
@@ -526,6 +558,9 @@ impl Library {
                 ""
             }
         );
+        if let Some(warning) = stale_notes_warning(meeting.notes_freshness()) {
+            let _ = writeln!(output, "{warning}");
+        }
         if !notes.title.trim().is_empty() {
             let _ = writeln!(output, "Title: {}", notes.title.trim());
         }
@@ -561,11 +596,17 @@ with get_transcript or search_transcripts for details, decisions, and action ite
             let _ = writeln!(output, "- Range: {}", range.describe());
         }
         if let Some(notes) = &meeting.manifest.notes {
+            if let Some(warning) = stale_notes_warning(meeting.notes_freshness()) {
+                let _ = write!(output, "\n> {warning}\n");
+            }
             let _ = write!(output, "\n{}\n", notes_markdown(notes));
         }
         let chapters = meeting.chapter_views(now_ms);
         if !chapters.is_empty() {
             output.push_str("\n## Chapters\n\n");
+            if let Some(warning) = meeting.chapters_stale_warning() {
+                let _ = write!(output, "> {warning}\n\n");
+            }
             for view in &chapters {
                 let _ = write!(
                     output,
@@ -583,7 +624,7 @@ with get_transcript or search_transcripts for details, decisions, and action ite
         let transcript = if entries.is_empty() && range.is_bounded() {
             "No transcript entries in this range.".into()
         } else {
-            transcript_markdown(&meeting.manifest, &entries)
+            transcript_markdown(&meeting.voices, &entries)
         };
         let _ = write!(output, "\n## Transcript\n\n{transcript}\n");
         Ok(output)
@@ -638,6 +679,9 @@ generates them; read the meeting with get_transcript or `hex meetings show`."
                 "named live while recording; boundaries not corrected"
             }
         );
+        if let Some(warning) = meeting.chapters_stale_warning() {
+            let _ = writeln!(output, "{warning}");
+        }
         for view in &chapters {
             let _ = writeln!(
                 output,
@@ -764,7 +808,13 @@ fn load(directory: &Path, id: &str, in_progress: bool) -> Result<Meeting> {
     };
     entries.retain(|entry| !entry.text.trim().is_empty());
     entries.sort_by_key(|entry| entry.start_ms);
-    let passages = passages(&manifest, &entries);
+    let voices = super::speakers::attribute_for_reading(
+        directory,
+        manifest.imported,
+        &mut entries,
+        source == TranscriptSource::Final,
+    );
+    let passages = passages(&manifest, &entries, &voices);
     Ok(Meeting {
         id: id.into(),
         manifest,
@@ -772,6 +822,7 @@ fn load(directory: &Path, id: &str, in_progress: bool) -> Result<Meeting> {
         in_progress,
         source,
         entries,
+        voices,
         warnings,
         passages,
     })
@@ -819,7 +870,11 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn passages(manifest: &MeetingManifest, entries: &[TranscriptEntry]) -> Vec<Passage> {
+fn passages(
+    manifest: &MeetingManifest,
+    entries: &[TranscriptEntry],
+    voices: &Voices,
+) -> Vec<Passage> {
     let mut passages = coalesce_with_options(
         entries.iter().cloned(),
         TurnOptions {
@@ -829,9 +884,16 @@ fn passages(manifest: &MeetingManifest, entries: &[TranscriptEntry]) -> Vec<Pass
     )
     .turns
     .into_iter()
-    .map(|turn| Passage::new(PassageKind::Speech(turn.source), turn.start_ms, turn.text))
+    .map(|turn| Passage {
+        label: voices.label_of(&turn).english(),
+        ..Passage::new(PassageKind::Speech(turn.source), turn.start_ms, turn.text)
+    })
     .collect::<Vec<_>>();
-    if let Some(notes) = &manifest.notes {
+    // Notes written before who said what last changed are not current
+    // evidence: search doesn't offer them (they stay readable, marked).
+    if let Some(notes) = &manifest.notes
+        && notes_freshness(voices, notes) == NotesFreshness::Current
+    {
         let text = format!("{}. {}", notes.title.trim(), notes.summary.trim());
         passages.push(Passage::new(PassageKind::Notes, 0, text));
     }
@@ -1747,7 +1809,7 @@ fn render_search(
             rank + 1,
             meeting.id,
             meeting.title(),
-            passage.speaker(meeting.manifest.imported),
+            passage.speaker(),
             hit.score,
             hit.labels.join(", ")
         );
@@ -1757,7 +1819,7 @@ fn render_search(
             let _ = writeln!(
                 output,
                 "    before ({} {}): {}",
-                previous.speaker(meeting.manifest.imported),
+                previous.speaker(),
                 format_duration(previous.start_ms),
                 tail(&previous.text, CONTEXT_CHARS)
             );
@@ -1769,7 +1831,7 @@ fn render_search(
             let _ = writeln!(
                 output,
                 "    after ({} {}): {}",
-                next.speaker(meeting.manifest.imported),
+                next.speaker(),
                 format_duration(next.start_ms),
                 head(&next.text, CONTEXT_CHARS)
             );
@@ -1964,7 +2026,7 @@ fn render_transcript(meeting: &Meeting, window: TranscriptWindow, now_ms: u64) -
             "[{} · {}] {}: {}",
             format_duration(turn.start_ms),
             clock_seconds(meeting.start_ms() + turn.start_ms),
-            meeting.manifest.speaker_label(turn.source),
+            meeting.voices.label_of(turn),
             turn.text
         );
     }

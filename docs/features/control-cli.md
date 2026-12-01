@@ -188,7 +188,10 @@ reload as the window's do, and `settings set` refuses a key whose capability
 the OS lacks
 (`settings list` marks it "not on this OS"). `meetings record|stop|copy-last`
 go to the meeting recorder (`meeting/runtime`) as the tray's items do, and
-`meetings delete` calls the pane's own delete (`meeting/delete`).
+`meetings delete` calls the pane's own delete (`meeting/delete`), and
+`meetings speakers <id> <correction>` the pane's own corrections
+(`meeting::speakers::correct`; `analyze` asks the meeting controller to tell
+the speakers apart, as the pane's ⋯ menu does).
 `control::meetings` holds the rules both hosts and `hex status` share: the
 record/stop decision from the mirrored state (a recording or a start whose
 stop is under way answers `record` with `busy` and `stop` with `unchanged`)

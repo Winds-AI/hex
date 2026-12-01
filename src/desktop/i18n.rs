@@ -30,11 +30,13 @@ mod middle_mouse;
 mod model_switch;
 pub(crate) mod numbers;
 mod onboarding;
+mod people;
 mod portuguese;
 mod routing;
 mod russian;
 mod screenshots;
 mod signature;
+mod speakers;
 mod strings;
 mod style;
 mod text_language;
@@ -407,6 +409,8 @@ pub(super) fn all_translations() -> impl Iterator<Item = &'static (&'static str,
         .chain(meetings::TRANSLATIONS)
         .chain(labs::TRANSLATIONS)
         .chain(meeting_audio_source::TRANSLATIONS)
+        .chain(speakers::TRANSLATIONS)
+        .chain(people::TRANSLATIONS)
         .chain(meeting_mute::TRANSLATIONS)
         .chain(confirm_cancel::TRANSLATIONS)
         .chain(middle_mouse::TRANSLATIONS)
@@ -655,6 +659,9 @@ mod tests {
         include_str!("../rune_ui/meeting_capsules/call_ended.rs"),
         include_str!("../rune_ui/meetings.rs"),
         include_str!("../rune_ui/meetings/selection.rs"),
+        include_str!("../rune_ui/meetings/chips.rs"),
+        include_str!("../rune_ui/meetings/people.rs"),
+        include_str!("../rune_ui/meetings/detail.rs"),
         include_str!("../rune_ui/models.rs"),
         include_str!("../rune_ui/found.rs"),
         include_str!("../rune_ui/found_choice.rs"),

@@ -662,6 +662,19 @@ mod tests {
     }
 
     #[test]
+    fn the_speakers_in_meetings_lab_ships_on_every_os_and_is_off_by_default() {
+        let feature = Feature::MeetingSpeakers;
+        assert_eq!(feature.name(), "meeting-speakers");
+        assert_eq!(feature.group(), Group::Meetings);
+        assert_eq!(feature.audience(), Audience::Everyone);
+        assert_eq!(feature.oses(), &[Os::Macos, Os::Windows, Os::Linux]);
+        assert_eq!(feature.added(), 20261125);
+        assert!(!feature.on(&AppSettings::default()));
+        assert!(feature.on_this_os());
+        assert_eq!(Feature::from_name("meeting-speakers"), Some(feature));
+    }
+
+    #[test]
     fn the_stop_any_call_recording_lab_ships_on_every_os_and_is_off_by_default() {
         let feature = Feature::StopAnyCallRecording;
         assert_eq!(feature.name(), "stop-any-call-recording");

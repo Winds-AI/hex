@@ -16,6 +16,7 @@ pub(crate) mod host;
 /// state the app mirrors answers them.
 pub(crate) mod meetings;
 pub mod settings;
+pub(crate) mod speakers_cli;
 pub(crate) mod transcript_cli;
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
@@ -123,6 +124,16 @@ pub enum ControlCommand {
     /// does: its exported Markdown and notes file, then its recording folder.
     MeetingDelete {
         /// The exact id `hex meetings list --json` prints.
+        id: String,
+    },
+    /// A correction to a finished meeting's speakers, as the Meetings
+    /// pane makes it (Labs › Speakers in meetings).
+    MeetingSpeakers {
+        id: String,
+        fix: crate::meeting::speakers::Fix,
+    },
+    /// Tell a finished meeting's speakers apart from its kept audio.
+    MeetingSpeakersAnalyze {
         id: String,
     },
     SettingsGet {
@@ -295,6 +306,16 @@ impl ControlReply {
 impl From<ControlError> for ControlReply {
     fn from(error: ControlError) -> Self {
         Self::error(error.code, error.message)
+    }
+}
+
+/// `hex meetings speakers <id> <correction>`: what the correction did.
+pub fn meeting_speakers_corrected(
+    answer: color_eyre::Result<crate::meeting::speakers::Applied>,
+) -> ControlReply {
+    match answer {
+        Ok(applied) => ControlReply::done(applied.message),
+        Err(error) => ControlReply::error("meeting-speakers", format!("{error:#}")),
     }
 }
 
@@ -1280,6 +1301,17 @@ mod tests {
             ControlCommand::MeetingStop,
             ControlCommand::MeetingCopyLast,
             ControlCommand::MeetingDelete {
+                id: "1790000500000-1002".into(),
+            },
+            ControlCommand::MeetingSpeakers {
+                id: "1790000500000-1002".into(),
+                fix: crate::meeting::speakers::Fix::Rename {
+                    speaker: 2,
+                    name: "Priya".into(),
+                    remember: false,
+                },
+            },
+            ControlCommand::MeetingSpeakersAnalyze {
                 id: "1790000500000-1002".into(),
             },
             ControlCommand::SettingsGet { key: None },

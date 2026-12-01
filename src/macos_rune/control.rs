@@ -178,6 +178,18 @@ impl Pump {
             ControlCommand::MeetingDelete { id } => {
                 Some(control::meeting_deleted(crate::meeting::delete(&id)))
             }
+            ControlCommand::MeetingSpeakers { id, fix } => Some(
+                control::meeting_speakers_corrected(crate::meeting::speakers::correct(&id, fix)),
+            ),
+            ControlCommand::MeetingSpeakersAnalyze { id } => Some(
+                match self
+                    .runtime
+                    .meeting(crate::meeting::MeetingRequest::TellSpeakersApart(id))
+                {
+                    Ok(()) => ControlReply::done("Telling the speakers apart"),
+                    Err(error) => ControlReply::error("unavailable", error),
+                },
+            ),
             ControlCommand::MeetingCopyLast => Some(
                 crate::meeting::latest_transcript_markdown()
                     .and_then(|markdown| {

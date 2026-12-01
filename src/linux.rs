@@ -57,6 +57,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Labs › Speakers in meetings: Hex's speaker engine as the child
+    /// process the app talks to over stdin and stdout.
+    #[command(name = "speaker-worker", hide = true)]
+    SpeakerWorker,
     #[command(flatten)]
     Control(ControlCli),
     /// Open the Hex window, starting Hex when it is not running (the default).
@@ -129,6 +133,11 @@ pub(crate) fn run(shutdown: &'static AtomicBool) -> Result<()> {
         hidden: false,
         rune_args: Vec::new(),
     });
+    // Labs › Speakers in meetings: a child of the running Hex, with no log,
+    // lock, or app of its own.
+    if let Command::SpeakerWorker = command {
+        return crate::meeting::speakers::serve_worker();
+    }
     // Before the log, which starts a thread, and before `hex restart` writes
     // session.env: a launcher and the service it talks to must agree on the
     // session (#756, #1506).
@@ -214,7 +223,9 @@ pub(crate) fn run(shutdown: &'static AtomicBool) -> Result<()> {
             }
             Ok(())
         }
-        Command::Control(_) | Command::Stop => unreachable!("handled before logging"),
+        Command::Control(_) | Command::Stop | Command::SpeakerWorker => {
+            unreachable!("handled before logging")
+        }
     }
 }
 

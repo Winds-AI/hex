@@ -280,6 +280,9 @@ pub struct LabsSettings {
     /// malformed saved value is dropped by the settings loader, so this
     /// reads as all computer audio.
     pub meeting_audio_source_choice: crate::meeting::audio_source::SourceChoice,
+    /// A published meeting's other voices are told apart as Speaker 1,
+    /// Speaker 2, and so on (every OS; Labs › Speakers in meetings).
+    pub meeting_speakers: bool,
     /// With `labs.annotate_replay` on, keeps a rolling 15 s display buffer via `SCClipBufferingOutput` (macOS 27+).
     pub annotate_replay: bool,
     /// An OpenCode service running in the default WSL distribution is used
@@ -610,6 +613,7 @@ impl Default for LabsSettings {
             meeting_indicator_display: false,
             meeting_audio_source: false,
             meeting_audio_source_choice: crate::meeting::audio_source::SourceChoice::All,
+            meeting_speakers: false,
             groups: std::collections::BTreeMap::new(),
             stop_when_call_ends: None,
             meeting_descriptive_filenames: None,

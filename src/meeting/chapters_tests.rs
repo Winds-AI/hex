@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicUsize;
 
 fn entry(source: MeetingSource, start_ms: u64, text: &str) -> TranscriptEntry {
     TranscriptEntry {
+        voice: None,
         source,
         start_ms,
         end_ms: start_ms + 5_000,
@@ -299,6 +300,7 @@ fn refine_with(
     let mut answers = answers.into_iter();
     refine(
         &every_30s(21),
+        &crate::meeting::Voices::none(false),
         live,
         10_000,
         timeout,
@@ -323,6 +325,7 @@ fn the_boundary_pass_asks_once_per_boundary_and_moves_it_to_the_best_split() {
     let mut answers = vec![(13..=21).collect::<Vec<i64>>(), (6..=13).collect()];
     let refinement = refine(
         &every_30s(21),
+        &crate::meeting::Voices::none(false),
         &live,
         10_000,
         Duration::from_secs(1),
@@ -578,7 +581,7 @@ fn a_section_holds_its_chapters_turns_as_markdown() {
         section_markdown(
             &chapters[0],
             &chapter_entries(&entries, &chapters, 0),
-            false
+            &crate::meeting::Voices::none(false)
         ),
         "## Image storage\n\nWhere images live.\n\n**Them** · 00:00\nWhere do images live?\n\n**You** · 01:00\nIn the bucket."
     );
@@ -586,12 +589,16 @@ fn a_section_holds_its_chapters_turns_as_markdown() {
         section_markdown(
             &chapters[1],
             &chapter_entries(&entries, &chapters, 1),
-            false
+            &crate::meeting::Voices::none(false)
         ),
         "## Motion lint\n\n**Them** · 03:20\nNow the lint rules.\n\n**You** · 03:50\nThey flag snaps."
     );
     assert_eq!(
-        section_markdown(&chapters[1], &chapter_entries(&entries, &chapters, 1), true),
+        section_markdown(
+            &chapters[1],
+            &chapter_entries(&entries, &chapters, 1),
+            &crate::meeting::Voices::none(true)
+        ),
         "## Motion lint\n\n**Speaker** · 03:20\nNow the lint rules.\n\n**Speaker** · 03:50\nThey flag snaps."
     );
 }
@@ -769,14 +776,15 @@ fn a_chapter_retitle_rewrites_an_unedited_notes_file_heading() {
     .unwrap();
     fs::write(
         &notes,
-        crate::meeting::notes_file::render(&manifest, &transcript),
+        crate::meeting::notes_file::render(&manifest, &transcript, None),
     )
     .unwrap();
     manifest.notes_export_path = Some(notes.clone());
     manifest.notes_export_sha256 = Some(crate::meeting::text_sha256(&fs::read(&notes).unwrap()));
 
     manifest.title = "Arcade planning".into();
-    retitle_export(&mut manifest, "Team sync");
+    // No speakers file in this folder: the notes are current.
+    retitle_export(&mut manifest, "Team sync", &folder);
 
     assert_eq!(manifest.export_path, Some(transcript.clone()));
     assert!(transcript.exists());
@@ -795,4 +803,36 @@ fn chapter_with(title: &str, start_ms: u64) -> Chapter {
         summary: format!("About {}.", title.to_lowercase()),
         ..chapter(title, start_ms)
     }
+}
+
+#[test]
+fn the_boundary_pass_names_speakers_as_every_reader_does() {
+    use crate::meeting::speakers::{Heard, preview};
+    let mut entries = every_30s(21);
+    let voices = preview(
+        &mut entries,
+        false,
+        |_, entry| (entry.source == MeetingSource::System).then_some(Heard::Speaker(1)),
+        &[(1, "Priya")],
+    );
+    let mut prompts = Vec::new();
+    refine(
+        &entries,
+        &voices,
+        &live_three(),
+        10_000,
+        Duration::from_secs(1),
+        &[],
+        || true,
+        |_, text, _| {
+            prompts.push(text.to_string());
+            Ok(Vec::new())
+        },
+    )
+    .unwrap();
+    assert!(
+        prompts.iter().any(|prompt| prompt.contains("Priya: ")),
+        "{prompts:?}"
+    );
+    assert!(!prompts.iter().any(|prompt| prompt.contains("Them: ")));
 }

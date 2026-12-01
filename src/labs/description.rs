@@ -279,6 +279,9 @@ impl Feature {
             Self::MiddleMouseDictation => {
                 "Hold the middle mouse button for half a second to start a hands-free dictation and long-press again to finish; the dictation shortcut can finish it too, and a long press finishes a hands-free dictation the shortcut started. Clicks still reach the app, and Escape cancels a hands-free dictation and stays out of the app (macOS)"
             }
+            Self::MeetingSpeakers => {
+                "After a meeting is transcribed, tell the other side's voices apart on this computer with the Sortformer speaker model (140 MB, downloaded when the lab is turned on) and label their lines Speaker 1, Speaker 2, and so on, numbered by first line; rename them per meeting. The microphone stays You. Up to four voices; two similar voices can merge into one"
+            }
         }
     }
 }

@@ -152,6 +152,161 @@ Delete transcript lines                       // Labs › Delete transcript line
         │   lines, since their stored text came from them; Regenerate summary
         │   reads the edited transcript
         └── see Delete transcript lines (Labs) below
+Speakers during the call                            // Labs › Speakers in meetings, off by default (every OS)
+        recording starts with the Lab on, `hexspk-worker` beside Hex
+        (`hexspk/bin`) or named by HEX_SPEAKER_WORKER, and its two models
+        installed -> a live speaker thread opens the worker's live mode for
+        the system track and streams it what capture delivers; otherwise
+        nothing starts and the meeting records exactly as without the Lab
+        ├── capture hands audio over without waiting (a full queue ends live
+        │   labels for the call); audio waiting for the engine is bounded at
+        │   30 s; past it, or after a second worker death, live labels stop
+        │   for the call and the pane says once "Speaker labels will finish
+        │   after the call"; recording, live text, and dictation never wait
+        ├── while dictation is busy no audio goes to the engine (its live
+        │   track works only on audio it is given); it catches up after,
+        │   within the same 30 s
+        ├── a worker that dies mid-call is started again once: live_open at
+        │   the last settled point with the voices heard so far as seeds, the
+        │   audio since then sent again (kept 150 s); a voice keeps its number
+        │   when its best seed is that voice at ≥ 0.58 and 0.10 ahead (naming
+        │   rules R3); a voice without an embedding yet reads unclear
+        ├── `speakers.live.json` beside the meeting: spans with live numbers
+        │   (first appearance, never renumbered; a merged voice's number is
+        │   retired), how far it heard and settled, state, worker and its hash
+        ├── the live transcript: a call line's heading reads "Speaker 2 ·
+        │   04:18" (each call line its own turn, so a label that changes
+        │   rewrites one heading and never moves the text); undecided ->
+        │   Speaker unclear; before any evidence -> Them; the microphone stays
+        │   You; one note above it: "Live labels can change after the call
+        │   ends."; no naming or correcting until the after-call result
+        ├── `hex meetings show --json`: `speaker_state.state` `live` (plus
+        │   `live_stopped`); exports, notes, and chapters never see live labels
+        └── after Stop the live labels stay on the final transcript until the
+            after-call pass publishes (or fails), then its whole result
+            replaces them at once; the live result is that pass's previous
+            proposal, so a voice that is the same voice keeps its number by
+            shared time (≥ 50 % of the longer); nothing live is a person's
+            fact; a call one worker heard whole (no restart, never stopped,
+            closed complete) parks that worker for at most 90 s (a new
+            recording, Delete, "Tell speakers apart", or quitting let it go):
+            when its closed track's `audio.sha256` equals system.wav's samples
+            as the worker decoded them, the after-call pass attributes the
+            lines against that track (similar_voices merged) instead of
+            analyzing system.wav again; otherwise it analyzes as before
+        (meeting/speakers/live.rs, handoff.rs; tests
+        meeting/speakers/tests/live_tests.rs, handoff_tests.rs;
+        measured in the personal build's live1/report.md simulated calls)
+Speakers                                            // Labs › Speakers in meetings, off by default (every OS)
+        on -> the speaker model downloads (pinned SHA-256, 140 MB) on the
+        controller's tick; after final publication one queue (one meeting at a
+        time, across meetings) runs a speaker worker child process over both
+        tracks (`hex speaker-worker`: Sortformer 4spk v2.1 in 10 min chunks,
+        60 s overlap, stitched by shared activity), stopped while dictation is
+        busy; notes wait for it at most 5 min
+        ├── result -> `speakers.json` beside the transcript (schema 2, atomic,
+        │   one writer, validated on load); transcript.ndjson, transcript.md,
+        │   the manifest, and the audio are never rewritten, so the official Hex
+        │   opens the meeting as before and ignores the file
+        ├── it keeps the timed spans with the engine's confidence, each voice's
+        │   embedding and the embedding model, and review items
+        ├── each line is bound to the analysis by its exact span and a digest of
+        │   its words: a deleted line never returns, rewritten words lose their
+        │   label (state needs_refresh) instead of inheriting one by timing; a
+        │   line the engine heard nobody near is stored as silent, not stale
+        ├── a line -> the voice that spoke ≥ 70 % of its voiced time (or, with no
+        │   voice during it, one within 300 ms) when the engine's confidence, if
+        │   given, is ≥ 0.5; two voices over each other for half of it ->
+        │   Overlapping speech; otherwise Speaker unclear, with its candidate
+        │   voices; never a silent guess
+        ├── speakers have stable ids, never reused; a rerun's voices are matched
+        │   to them by the time they spoke in the previous analysis (never by
+        │   the corrected view), so corrections and Undo mean the same after any
+        │   rerun; a confirmed speaker a new run splits or merges is asked about
+        │   ("The new analysis couldn't tell which voice is Alice": Is Alice /
+        │   Not them) instead of guessed; labels run 1, 2, 3 where ids skip
+        ├── a yes to such a question covers what its card presented (the
+        │   question's own audio); if that voice has grown since, the rest is
+        │   asked about again, and Undo takes the answer and that question back
+        ├── a line holding a confirmed speaker's speech still shows another
+        │   voice the latest run heard talking over it for ≥ 0.4 s ("Alice and
+        │   Speaker 3"; "and unclear speech" when that voice reads as a
+        │   confirmed person whose speech is not here); a line given to
+        │   someone shows only them
+        ├── two agreeing clean line fixes name their voice only while both stay
+        │   given to that person and no line given to someone else votes for
+        │   that voice; a contradicting fix withdraws the name (the voice names
+        │   nobody) and asks about the voice; renames and given lines stay;
+        │   a line fix is saved at once and its line's cosine (≥ 1 s clean
+        │   speech) is embedded after on a thread of its own, then stored and
+        │   the fix weighed again while it is still the latest and the
+        │   analysis is unchanged
+        ├── the microphone's one voice reads You by default (unclear lines stay
+        │   unclear, a line given to someone stays theirs, Not me is kept); with
+        │   two people at the Mac each is a speaker until one is marked "This is
+        │   me"; an imported file's lines keep Speaker until a voice is found
+        ├── one projection (`speakers::attribute`) feeds every reader: the pane,
+        │   its copies, Copy all (the exported file only while it is Hex's
+        │   current copy), the exported Markdown, subtitles, `hex meetings show`
+        │   (+ --json `attribution`, `speakers`, `speaker_state`), MCP, search
+        │   passages, chapter copies and refinement, Option-Control-V, and the
+        │   notes' input; notes record the speakers revision they saw and say
+        │   when a later correction makes them out of date
+        ├── corrections (Lab on, any finished meeting, with or without decided
+        │   speakers, a model, or audio, also during a rerun), stored in
+        │   `speakers.json` and replayed over every later analysis:
+        │   ├── a turn's name (after its speaker's color dot; amber, with a
+        │   │   quiet amber rule and tint on the turn, when unclear) -> "Who
+        │   │   said this?": Play line, its candidate voices first, every
+        │   │   speaker, New speaker
+        │   ├── Select lines -> Assign speaker… gives every selected line to
+        │   │   one speaker or a New speaker at once; each line of a coalesced
+        │   │   turn is its own row
+        │   ├── a speaker's chip (color dot, name, a check when Hex recognized
+        │   │   a remembered person, line count) -> its popover: Play sample
+        │   │   ("Audio no longer kept" once expired), Rename with the people
+        │   │   Hex knows as one-press names and Remember voice (on when
+        │   │   naming an unnamed voice), Show only this speaker, Same person
+        │   │   as…, Clear name, This is me / Not me (microphone voices)
+        │   ├── a remembered person a voice may be shows as a dashed "Name?"
+        │   │   chip with ✓ (confirm_suggestion, a rename Undo takes back) and
+        │   │   × (reject_suggestion); no match score is ever shown
+        │   ├── "? N unclear" on the right of "Speakers" shows only the lines
+        │   │   worth checking; Show all lines beside "Transcript" ends a filter
+        │   ├── Undo <what> beside "Speakers", from the stored log, so it
+        │   │   survives closing the meeting and any rerun
+        │   └── hex meetings speakers <id> rename|clear-name|assign|merge|split|
+        │       me|undo|analyze, through the running Hex (refused with the Lab off)
+        ├── a correction re-decides other unclear lines: merging the voices an
+        │   unclear line was torn between settles it; with an engine that gives
+        │   embeddings, an unclear line that sounds like a corrected speaker
+        │   (one of its own candidates, clearly not like anyone else) becomes
+        │   theirs (Sortformer gives none)
+        ├── People (the header's Recordings | People N | Settings, Lab on):
+        │   everyone remembered in `people.json`, each with their color,
+        │   "N meetings · Last seen <day>" (+ "· Learning voice" under 20 s of
+        │   their voice; raw seconds never show), Play (their saved clip),
+        │   Rename, and Forget (confirmed). A person's first confirmed meeting
+        │   with audio saves up to 4 s of their clean speech as
+        │   `people/<id>.wav` (16 kHz mono, about 128 KB) beside `people.json`,
+        │   so Play works after that meeting's audio expires; Forget deletes it
+        │   (`a_remembered_person_keeps_a_four_second_clip_until_forgotten`,
+        │   rune_ui/meetings/speakers_tests.rs)
+        ├── ⋯ -> Tell speakers apart… on an older meeting whose audio is kept, or
+        │   Tell speakers apart again; a running one shows progress and Stop
+        ├── a newer, damaged, or inconsistent `speakers.json` is ignored and
+        │   never overwritten; it goes to the Trash with its meeting
+        ├── rename, audio expiry, and the export rewrite share one manifest
+        │   lock; an export failure is kept and retried, a crash mid-write is
+        │   recovered from a journalled checksum
+        ├── a tracked separate notes file follows on its own checksum: it still
+        │   gets its "may be out of date" note when the Markdown was edited
+        │   elsewhere, and a failed write of either keeps the export out of
+        │   date, retried later
+        └── Delete, expiry, and audio expiry stop a run instead of waiting for
+            it; a result that arrives after the folder moved writes nothing
+        (meeting/speakers.rs, meeting/speakers/, rune_ui/meetings/speakers.rs,
+        control/speakers_cli.rs)
 Live transcript scrolling                           // always on (#1332; graduated from Labs)
         while the selected meeting is Starting or Recording (no Stop
         pending), the detail card's scroll sticks to the bottom: new turns
@@ -2993,6 +3148,24 @@ so ssh-agent access from launchd is unverified.
   Apple Intelligence and a given OpenCode model honour it, and how they word a
   title or summary whose script has no spaces or `.`/`!`/`?` sentence ends
   (`clean_title`, `clean_summary`), are unmeasured.
+- Speakers in meetings (Labs) has not run on a call Hex itself recorded: on
+  Linux the final pass and the speakers run were driven over two real
+  multi-speaker recordings by the ignored
+  `a_real_call_is_transcribed_and_its_voices_told_apart` (see core/report.md of
+  the personal build for the commands and the scores); the capture side was
+  not. Sortformer finds at most 4 voices per 10 min chunk, two similar voices
+  can merge into one speaker, and its spans carry no confidence or embedding.
+  The worker's dictation pause (SIGSTOP of its process group) and the
+  five-minute notes bound are read in code, not measured on a Mac.
+- Speakers during the call (Labs) ran only in simulated calls on a CPU-only
+  Linux VM (16 vCPU, no GPU), where `hexspk-worker`'s live mode runs at about
+  half real time beside Parakeet's live transcription (1.7x idle), so the
+  30 s bound ends live labels about a minute into every call there; label
+  quality was measured with the measurement-only
+  `HEX_LIVE_SPEAKERS_MOST_WAITING_S` raising the bound. On a Mac the engine
+  runs on Metal (its own measure: about 40 ms per second of audio); live
+  labels have not run on a Mac, Windows (no `hexspk-worker` build), or a
+  real call.
 - Live chapters (Labs) have not run in a real recording: the worker,
   manifest writes, title updates, menu bar Copy Section, and the boundary pass
   after publication ran only in unit tests and the debug CLI over one synthetic

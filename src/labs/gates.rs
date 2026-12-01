@@ -51,6 +51,13 @@ pub fn meeting_microphone_mute() -> bool {
     feature_on(Feature::MeetingMicrophoneMute)
 }
 
+/// Labs › Speakers in meetings: a published meeting's other voices are told
+/// apart and the speaker model downloads (every OS with meetings; read by
+/// the meeting controller at each publication and on each pass).
+pub fn meeting_speakers() -> bool {
+    feature_on(Feature::MeetingSpeakers)
+}
+
 /// Labs › Indicator on any display: a released meeting capsule lands in
 /// the corner of the display under the pointer, and the capsules show on the
 /// display they were dragged to instead of only the primary display (macOS

@@ -212,6 +212,49 @@ pub const SPEECH_DETECTOR_ARTIFACT: GgufArtifact = GgufArtifact {
 #[cfg_attr(test, allow(dead_code))]
 const SPEECH_DETECTOR_NAME: &str = "the speech detector";
 
+/// Streaming Sortformer v2.1 (four speakers). Labs › Speakers in meetings
+/// tells a meeting's other voices apart with it; it downloads only once that
+/// Lab is on. This artifact and `speakers::diarize_track` are the whole
+/// model seam: another diarization model in the same GGUF format (for
+/// example the 8-speaker Nemotron one) replaces this constant.
+pub const SPEAKER_MODEL_ARTIFACT: GgufArtifact = GgufArtifact {
+    filename: Cow::Borrowed("diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf"),
+    stored_as: None,
+    revision: "60ebab3ef7cae9869be0abcde13360347e96ba03",
+    repository: "handy-computer/diar_streaming_sortformer_4spk-v2.1-gguf",
+    bytes: 139_310_336,
+    sha256: Cow::Borrowed("a5dacdc650790266c7a362e54e6bf51952015487edaa606c4e11632bc32442a9"),
+    architecture: "sortformer",
+    variant: Cow::Borrowed("diar_streaming_sortformer_4spk-v2.1"),
+};
+#[cfg_attr(test, allow(dead_code))]
+const SPEAKER_MODEL_NAME: &str = "the speaker model";
+/// The speaker engine `hexspk-worker`'s two models (its protocol 3): the
+/// Nemotron-3 diarizer and the CAM++ voice embedder, pinned by revision,
+/// size and SHA-256 like every model Hex downloads. The embedder is the
+/// same file the engine's own install script pins (published by sherpa-onnx;
+/// this mirror is its author's Hugging Face copy, identical by SHA-256).
+pub const SPEAKER_DIARIZER_ARTIFACT: GgufArtifact = GgufArtifact {
+    filename: Cow::Borrowed("Nemotron-3-Diarization.q8_0.gguf"),
+    stored_as: None,
+    revision: "f667ed73aee57d40cc39428eb768b4fd87a0a29e",
+    repository: "nvidia/Nemotron-3-Diarization",
+    bytes: 107_012_128,
+    sha256: Cow::Borrowed("08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"),
+    architecture: "diarization",
+    variant: Cow::Borrowed("Nemotron-3-Diarization.q8_0"),
+};
+pub const SPEAKER_EMBEDDER_ARTIFACT: GgufArtifact = GgufArtifact {
+    filename: Cow::Borrowed("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"),
+    stored_as: None,
+    revision: "a8055d6daef723a6a4ecf4de233708575bf4994f",
+    repository: "csukuangfj/speaker-embedding-models",
+    bytes: 29_596_979,
+    sha256: Cow::Borrowed("98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5"),
+    architecture: "speaker-embedding",
+    variant: Cow::Borrowed("3dspeaker_campplus_sv_en_voxceleb_16k"),
+};
+
 pub fn definition(id: TranscriptionModelId) -> ModelRef {
     if let TranscriptionModelId::Custom(id) = id {
         return super::custom_models::definition(id);
@@ -753,6 +796,61 @@ pub fn speech_detector_path() -> Result<PathBuf> {
 pub fn speech_detector_installed() -> bool {
     speech_detector_path()
         .and_then(|path| Ok(fs::metadata(path)?.len() == SPEECH_DETECTOR_ARTIFACT.bytes))
+        .unwrap_or(false)
+}
+
+/// Downloads the meeting speaker model unless a verified copy is installed.
+#[cfg_attr(test, allow(dead_code))]
+pub fn download_speaker_model(canceled: &AtomicBool) -> Result<PathBuf> {
+    download_artifact(
+        &SPEAKER_MODEL_ARTIFACT,
+        SPEAKER_MODEL_NAME,
+        canceled,
+        &AtomicU64::new(0),
+        &AtomicU8::new(ModelPreparationStage::Downloading as u8),
+    )
+}
+
+/// Downloads (and verifies) `hexspk-worker`'s two models, once.
+#[cfg_attr(test, allow(dead_code))]
+pub fn download_speaker_engine_models(canceled: &AtomicBool) -> Result<(PathBuf, PathBuf)> {
+    let diarizer = download_artifact(
+        &SPEAKER_DIARIZER_ARTIFACT,
+        "the speaker diarization model",
+        canceled,
+        &AtomicU64::new(0),
+        &AtomicU8::new(ModelPreparationStage::Downloading as u8),
+    )?;
+    let embedder = download_artifact(
+        &SPEAKER_EMBEDDER_ARTIFACT,
+        "the voice embedding model",
+        canceled,
+        &AtomicU64::new(0),
+        &AtomicU8::new(ModelPreparationStage::Downloading as u8),
+    )?;
+    Ok((diarizer, embedder))
+}
+
+/// `hexspk-worker`'s two models, when both are installed and were verified
+/// against their pinned SHA-256 when they downloaded.
+pub fn speaker_engine_models() -> Option<(PathBuf, PathBuf)> {
+    let directory = models_dir().ok()?;
+    let diarizer = directory.join(SPEAKER_DIARIZER_ARTIFACT.local_name());
+    let embedder = directory.join(SPEAKER_EMBEDDER_ARTIFACT.local_name());
+    (artifact_receipt_matches(&diarizer, &SPEAKER_DIARIZER_ARTIFACT)
+        && artifact_receipt_matches(&embedder, &SPEAKER_EMBEDDER_ARTIFACT))
+    .then_some((diarizer, embedder))
+}
+
+pub fn speaker_model_path() -> Result<PathBuf> {
+    Ok(models_dir()?.join(SPEAKER_MODEL_ARTIFACT.local_name()))
+}
+
+/// Whether the speaker model is installed at its pinned size. Its checksum
+/// is checked when it downloads.
+pub fn speaker_model_installed() -> bool {
+    speaker_model_path()
+        .and_then(|path| Ok(fs::metadata(path)?.len() == SPEAKER_MODEL_ARTIFACT.bytes))
         .unwrap_or(false)
 }
 
@@ -1371,7 +1469,12 @@ mod tests {
                 ModelRuntime::Gguf(artifact) => Some(artifact.as_ref()),
                 ModelRuntime::AppleSpeech => None,
             })
-            .chain([&SPEECH_DETECTOR_ARTIFACT]);
+            .chain([
+                &SPEECH_DETECTOR_ARTIFACT,
+                &SPEAKER_MODEL_ARTIFACT,
+                &SPEAKER_DIARIZER_ARTIFACT,
+                &SPEAKER_EMBEDDER_ARTIFACT,
+            ]);
         for artifact in artifacts {
             if let Some(other) = stored.insert(artifact.local_name(), artifact.filename.as_ref()) {
                 panic!(

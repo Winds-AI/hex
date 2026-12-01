@@ -56,6 +56,28 @@ impl LocalMeetings {
             MeetingRequest::Rename { id, title } => crate::meeting::rename(&id, &title)
                 .map(|_| ())
                 .map_err(failed),
+            MeetingRequest::Speakers { id, fix } => crate::meeting::speakers::correct(&id, fix)
+                .map(|_| ())
+                .map_err(failed),
+            MeetingRequest::ConfirmPerson { id, speaker } => {
+                crate::meeting::speakers::confirm_in_meeting(&id, speaker).map_err(failed)
+            }
+            MeetingRequest::RejectPerson { id, speaker } => {
+                crate::meeting::speakers::reject_in_meeting(&id, speaker).map_err(failed)
+            }
+            MeetingRequest::RenamePerson { id, name } => {
+                crate::meeting::speakers::rename_person(&id, &name).map_err(failed)
+            }
+            MeetingRequest::ForgetPerson(id) => {
+                crate::meeting::speakers::forget_person(&id).map_err(failed)
+            }
+            MeetingRequest::TellSpeakersApart(id) => {
+                crate::meeting::runtime::request(Controller::TellSpeakersApart(id))
+            }
+            MeetingRequest::StopSpeakers(id) => {
+                crate::meeting::speakers::cancel(&id);
+                Ok(())
+            }
             MeetingRequest::Trash(id) => crate::meeting::trash(&id).map_err(failed),
             MeetingRequest::Reveal(target) => {
                 // A file is selected in its folder; a recording folder opens
@@ -157,7 +179,13 @@ fn pane_meeting(
     let transcript = if meeting.entries.is_empty() && !meeting.warnings.is_empty() {
         Transcript::Unavailable(meeting.warnings.join("\n"))
     } else {
-        Transcript::Loaded(turns(&meeting.entries))
+        Transcript::Loaded(turns(
+            &meeting.entries,
+            matches!(
+                meeting.voices.state,
+                crate::meeting::speakers::State::Live { .. }
+            ),
+        ))
     };
     let folder = root.join(&meeting.id);
     Meeting {
@@ -189,6 +217,14 @@ fn pane_meeting(
         live_error: manifest.live_transcription_error.clone(),
         microphone_warning: manifest.microphone.warning,
         transcript,
+        voices: meeting.voices.clone(),
+        speakers_running: crate::meeting::speakers_in_progress(&meeting.id),
+        speakers_progress: crate::meeting::speakers_progress(&meeting.id)
+            .map(|done| (done * 100.0).round() as u8),
+        summary_stale: meeting
+            .notes_freshness()
+            .filter(|freshness| *freshness != crate::meeting::query::NotesFreshness::Current),
+        audio_kept: manifest.audio_removed_at_ms.is_none(),
         imported: manifest.imported,
         // Sections come from the transcript lines, not the merged turns, as
         // the menu bar and `hex meetings show --chapter` read them.
@@ -212,11 +248,30 @@ fn pane_meeting(
 }
 
 /// Speaker turns, marking silences of 30 s or more. Each turn carries the
-/// published lines it covers so the pane can delete exactly those.
-fn turns(entries: &[crate::meeting::TranscriptEntry]) -> Vec<Turn> {
+/// published lines it covers so the pane can delete exactly those. With
+/// live labels (`live`) each line of the call is a turn of its own, so a
+/// provisional label that changes rewrites one heading in place and never
+/// joins or splits turns: the text doesn't move.
+fn turns(entries: &[crate::meeting::TranscriptEntry], live: bool) -> Vec<Turn> {
     let mut previous_end: Option<u64> = None;
     let mut cursor = 0;
-    crate::meeting::coalesce_transcript(entries.iter().cloned())
+    let coalesced = if live {
+        let mut turns = Vec::with_capacity(entries.len());
+        let mut yours = Vec::new();
+        for entry in entries {
+            if entry.source == crate::meeting::MeetingSource::System {
+                turns.extend(crate::meeting::coalesce_transcript(yours.drain(..)));
+                turns.extend(crate::meeting::coalesce_transcript([entry.clone()]));
+            } else {
+                yours.push(entry.clone());
+            }
+        }
+        turns.extend(crate::meeting::coalesce_transcript(yours));
+        turns
+    } else {
+        crate::meeting::coalesce_transcript(entries.iter().cloned())
+    };
+    coalesced
         .into_iter()
         .map(|turn| {
             let pause_before_ms = previous_end
@@ -226,22 +281,32 @@ fn turns(entries: &[crate::meeting::TranscriptEntry]) -> Vec<Turn> {
             // The entries are sorted and coalescing keeps their order, so a
             // turn covers the next contiguous lines inside its own span.
             let mut covered = Vec::new();
+            let mut texts = Vec::new();
+            let single_entry_only = !matches!(
+                turn.voice,
+                None | Some(crate::meeting::speakers::Voice::Speaker(_))
+            );
             while let Some(entry) = entries.get(cursor) {
-                if entry.source != turn.source
+                if (!covered.is_empty() && single_entry_only)
+                    || entry.source != turn.source
+                    || entry.voice != turn.voice
                     || entry.start_ms < turn.start_ms
                     || entry.end_ms > turn.end_ms
                 {
                     break;
                 }
                 covered.push(crate::meeting::TranscriptEntryKey::of(entry));
+                texts.push(entry.text.trim().to_string());
                 cursor += 1;
             }
             Turn {
                 mine: turn.source == crate::meeting::MeetingSource::Microphone,
+                voice: turn.voice,
                 start_ms: turn.start_ms,
                 text: turn.text,
                 pause_before_ms,
                 entries: covered,
+                texts,
             }
         })
         .collect()
@@ -269,11 +334,46 @@ mod tests {
     use super::*;
     use crate::meeting::{MeetingSource, TranscriptEntry, TranscriptEntryKey};
 
+    /// With live labels each line of the call is its own turn, so a label
+    /// that changes rewrites one heading and never joins or splits turns;
+    /// the microphone's lines still read as one turn of You.
+    #[test]
+    fn live_labels_give_each_call_line_its_own_turn() {
+        let line = |source, start_ms: u64, end_ms: u64, text: &str| TranscriptEntry {
+            voice: None,
+            source,
+            start_ms,
+            end_ms,
+            text: text.into(),
+        };
+        let entries = vec![
+            line(MeetingSource::System, 0, 1_000, "One."),
+            line(MeetingSource::System, 1_200, 2_000, "Two."),
+            line(MeetingSource::Microphone, 2_100, 2_500, "Yes."),
+            line(MeetingSource::Microphone, 2_600, 3_000, "Sure."),
+            line(MeetingSource::System, 3_100, 4_000, "Three."),
+        ];
+        let live = turns(&entries, true);
+        assert_eq!(
+            live.iter()
+                .map(|turn| turn.text.as_str())
+                .collect::<Vec<_>>(),
+            ["One.", "Two.", "Yes. Sure.", "Three."]
+        );
+        assert_eq!(live.iter().map(|turn| turn.entries.len()).sum::<usize>(), 5);
+        assert_eq!(
+            turns(&entries, false).len(),
+            3,
+            "without live labels, as before"
+        );
+    }
+
     /// Each displayed turn carries exactly the published lines under it, in
     /// transcript order, however the speakers interleave.
     #[test]
     fn turns_carry_exactly_their_own_published_lines() {
         let line = |source, start_ms: u64, end_ms: u64, text: &str| TranscriptEntry {
+            voice: None,
             source,
             start_ms,
             end_ms,
@@ -293,7 +393,7 @@ mod tests {
         ];
         let keys = |turn: &Turn| turn.entries.clone();
         let of = TranscriptEntryKey::of;
-        let turns = turns(&entries);
+        let turns = turns(&entries, false);
         assert_eq!(
             turns.iter().map(|turn| turn.start_ms).collect::<Vec<_>>(),
             [0, 8_000, 12_000, 20_000],
@@ -361,6 +461,7 @@ mod tests {
         // One speaker's two lines join into one turn across the boundary
         // at 06:30; the second line belongs to the chapter after.
         let line = |start_ms: u64, end_ms: u64, text: &str| crate::meeting::TranscriptEntry {
+            voice: None,
             source: crate::meeting::MeetingSource::Microphone,
             start_ms,
             end_ms,
@@ -396,7 +497,7 @@ mod tests {
             let menu = crate::meeting::section_markdown(
                 &chapters[index],
                 &crate::meeting::chapter_entries(&entries, chapters, index),
-                meeting.manifest.imported,
+                &crate::meeting::Voices::none(meeting.manifest.imported),
             );
             assert_eq!(chapter.markdown, menu);
             let cli = library.chapter_markdown(id, index + 1, now_ms).unwrap();

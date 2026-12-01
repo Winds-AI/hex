@@ -95,7 +95,8 @@ pub(super) fn write_after_notes(manifest: &mut MeetingManifest, create: bool) {
     let Some(transcript) = manifest.export_path.clone().filter(|path| path.exists()) else {
         return;
     };
-    if let Err(error) = update(manifest, &transcript, create) {
+    // Notes just written from the speakers as they are: current.
+    if let Err(error) = update(manifest, &transcript, create, None) {
         tracing::warn!(
             %error,
             meeting = manifest.id,
@@ -107,14 +108,11 @@ pub(super) fn write_after_notes(manifest: &mut MeetingManifest, create: bool) {
 /// Re-renders a tracked notes file whose bytes Hex still wrote, so its
 /// heading and transcript link follow a rename or chapter retitle. Never
 /// creates one: only [`write_after_notes`] does, and only with Separate notes file on.
-pub(super) fn refresh(manifest: &mut MeetingManifest) {
-    let Some(transcript) = manifest.export_path.clone().filter(|path| path.exists()) else {
-        return;
-    };
-    if manifest.notes_export_path.is_none() {
-        return;
-    }
-    if let Err(error) = update(manifest, &transcript, false) {
+/// `warning`: what to say when who said what changed after the notes were
+/// written (`speakers::notes_warning`), so the file says it like every
+/// other reader.
+pub(super) fn refresh(manifest: &mut MeetingManifest, warning: Option<&str>) {
+    if let Err(error) = try_refresh(manifest, warning) {
         tracing::warn!(
             %error,
             meeting = manifest.id,
@@ -123,7 +121,25 @@ pub(super) fn refresh(manifest: &mut MeetingManifest) {
     }
 }
 
-fn update(manifest: &mut MeetingManifest, transcript: &Path, create: bool) -> Result<()> {
+/// `refresh`, saying when the notes file could not be written, so a caller
+/// that tracks whether the export is current (the speakers' export) keeps it
+/// out of date and retries.
+pub(super) fn try_refresh(manifest: &mut MeetingManifest, warning: Option<&str>) -> Result<()> {
+    let Some(transcript) = manifest.export_path.clone().filter(|path| path.exists()) else {
+        return Ok(());
+    };
+    if manifest.notes_export_path.is_none() {
+        return Ok(());
+    }
+    update(manifest, &transcript, false, warning)
+}
+
+fn update(
+    manifest: &mut MeetingManifest,
+    transcript: &Path,
+    create: bool,
+    warning: Option<&str>,
+) -> Result<()> {
     let path = match manifest.notes_export_path.clone() {
         Some(path) if path.exists() => path,
         Some(path) => {
@@ -163,7 +179,11 @@ fn update(manifest: &mut MeetingManifest, transcript: &Path, create: bool) -> Re
             return Ok(());
         }
     }
-    let markdown = render(manifest, transcript);
+    let markdown = render(manifest, transcript, warning);
+    if fs::read_to_string(&path).ok().as_deref() == Some(markdown.as_str()) {
+        manifest.notes_export_path = Some(path);
+        return Ok(());
+    }
     write_atomically(&path, &markdown)?;
     manifest.notes_export_path = Some(path);
     manifest.notes_export_sha256 = Some(super::text_sha256(markdown.as_bytes()));
@@ -213,7 +233,11 @@ fn base_name(transcript: &Path) -> Option<String> {
 
 /// The notes file's Markdown: metadata, a relative link to the transcript,
 /// the summary, chapters, and the notes block's footer.
-pub(super) fn render(manifest: &MeetingManifest, transcript: &Path) -> String {
+pub(super) fn render(
+    manifest: &MeetingManifest,
+    transcript: &Path,
+    warning: Option<&str>,
+) -> String {
     let started = LocalTime::from_ms(manifest.created_at_ms);
     let mut markdown = format!("# {}\n\n", display_title(manifest).trim());
     markdown.push_str(&format!(
@@ -237,6 +261,9 @@ pub(super) fn render(manifest: &MeetingManifest, transcript: &Path) -> String {
         percent_encode(&transcript_name)
     ));
     markdown.push_str("\n## Summary\n\n");
+    if let Some(warning) = warning {
+        markdown.push_str(&format!("> {warning}\n\n"));
+    }
     let summary = manifest
         .notes
         .as_ref()
@@ -607,7 +634,7 @@ mod tests {
 
         manifest.title = "Arcade planning".into();
         let renamed = rename_to_title(&mut manifest, "Arcade planning", true).expect("renamed");
-        refresh(&mut manifest);
+        refresh(&mut manifest, None);
 
         assert_eq!(
             renamed,

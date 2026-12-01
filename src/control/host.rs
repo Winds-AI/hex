@@ -219,6 +219,15 @@ fn command(host: &dyn Host, command: ControlCommand) -> ControlReply {
             Err(error) => ControlReply::error("failed", format!("couldn't copy it: {error}")),
         },
         ControlCommand::MeetingDelete { id } => super::meeting_deleted(crate::meeting::delete(&id)),
+        ControlCommand::MeetingSpeakers { id, fix } => {
+            super::meeting_speakers_corrected(crate::meeting::speakers::correct(&id, fix))
+        }
+        ControlCommand::MeetingSpeakersAnalyze { id } => match crate::meeting::runtime::request(
+            crate::meeting::MeetingRequest::TellSpeakersApart(id),
+        ) {
+            Ok(()) => ControlReply::done("Telling the speakers apart"),
+            Err(error) => ControlReply::error("unavailable", error),
+        },
         ControlCommand::SettingsGet { key } => reply(load().and_then(|settings| {
             Ok(ControlReply::Settings {
                 settings: match key {

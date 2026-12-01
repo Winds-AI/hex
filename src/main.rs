@@ -160,6 +160,10 @@ enum Command {
     },
     /// The Scrawl capture capsule in a window of its own, driven by a fake
     /// host, with live tuning. Records and sends nothing.
+    /// Labs › Speakers in meetings: Hex's speaker engine as the child
+    /// process the app talks to over stdin and stdout.
+    #[command(name = "speaker-worker", hide = true)]
+    SpeakerWorker,
     #[cfg(hex_capture)]
     #[command(name = "capsule-playground", hide = true)]
     CapsulePlayground {
@@ -325,6 +329,11 @@ fn main() -> Result<()> {
     if opens_app(cli.command.as_ref(), bundled_watcher) {
         rune::prewarm_gpu();
     }
+    // A child of the running Hex: no data folder, log, lock, GUI, or
+    // settings of its own; it reads requests until its parent goes away.
+    if let Some(Command::SpeakerWorker) = &cli.command {
+        return meeting::speakers::serve_worker();
+    }
     // A window of its own: no data folder, log, lock, or settings, so it
     // runs beside the installed Hex.
     #[cfg(hex_capture)]
@@ -451,6 +460,7 @@ fn main() -> Result<()> {
             local_api::run_service(&log_dir, event_path, embedded, &SHUTDOWN)
         }
         Command::Control(_) => unreachable!("handled before startup"),
+        Command::SpeakerWorker => unreachable!("handled before startup"),
         #[cfg(hex_capture)]
         Command::CapsulePlayground { .. } => unreachable!("handled before startup"),
         Command::Dev { command } => {

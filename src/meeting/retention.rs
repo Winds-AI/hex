@@ -137,6 +137,10 @@ pub(super) fn trash_expired(
     if notes_in_progress(&manifest.id) {
         return Err(eyre!("its notes are being written"));
     }
+    // Speakers never keep an expired meeting: a run stops, and its result
+    // can't land while the folder moves (see `delete_meeting`).
+    super::speakers::cancel(&manifest.id);
+    let _speakers = super::speakers::hold_writer();
     move_to_trash(directory)
 }
 
@@ -227,6 +231,9 @@ pub(super) fn trash_audio_tracks(
     if manifest.audio_removed_at_ms.is_some() {
         return Ok(());
     }
+    // A speakers run stops rather than hear half the audio; it records
+    // that the audio is gone.
+    super::speakers::cancel(&manifest.id);
     for file in [&manifest.system.file, &manifest.microphone.file] {
         let path = directory.join(file);
         if path.exists() {
@@ -234,6 +241,7 @@ pub(super) fn trash_audio_tracks(
         }
     }
     // Re-read so concurrent manifest updates are not lost.
+    let _manifest = super::hold_manifest();
     let mut manifest = read_manifest(directory)?;
     manifest.audio_removed_at_ms = Some(now_ms());
     write_manifest(directory, &manifest)

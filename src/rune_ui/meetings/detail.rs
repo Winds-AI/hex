@@ -145,6 +145,7 @@ pub(super) fn detail(ui: &Ui, p: Paint, meeting: &Meeting, layer: &mut Vec<El>) 
             .as_deref()
             .filter(|_| active)
             .map(|error| ("live-error", tr("Live transcript unavailable."), error)),
+        speakers::error(meeting),
     ];
     let mut body = col().key("detail-body").gap(24.0).pt(4.0).pb(16.0);
     for (key, title, error) in errors.into_iter().flatten() {
@@ -181,6 +182,9 @@ pub(super) fn detail(ui: &Ui, p: Paint, meeting: &Meeting, layer: &mut Vec<El>) 
                     ),
             );
         }
+        if meeting.summary_stale.is_some() && !meeting.notes_running {
+            notes = notes.child(speakers::stale_summary(ui, p, meeting));
+        }
         if let Some(summary) = &meeting.summary {
             let summary = summary.trim();
             notes = notes.child(
@@ -204,19 +208,48 @@ pub(super) fn detail(ui: &Ui, p: Paint, meeting: &Meeting, layer: &mut Vec<El>) 
     if !meeting.chapters.is_empty() {
         body = body.child(chapters(p, meeting, &copied));
     }
+    body = body.children(speakers::section(ui, p, meeting, layer));
     let transcript_label = match meeting.status {
         Status::Starting | Status::Recording if !pane.stop_pending => tr("Live transcript"),
         Status::Starting | Status::Recording | Status::Transcribing => tr("Draft transcript"),
         Status::Complete => tr("Transcript"),
         Status::Interrupted | Status::Failed => tr("Recovered draft"),
     };
+    let mut heading = row()
+        .key("transcript-header")
+        .gap(8.0)
+        .center_y()
+        .child(body_heading(p, "transcript-label", transcript_label));
+    if !selecting && chips::filter(ui, meeting).is_some() {
+        let id = meeting.id.clone();
+        heading = heading.child(
+            Button::new(tr("Show all lines"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |ui: &mut Ui| {
+                    if ui.meetings.filter.as_ref().is_some_and(|(at, _)| *at == id) {
+                        ui.meetings.filter = None;
+                    }
+                })
+                .build(p.k)
+                .key("transcript-show-all"),
+        );
+    }
     body = body.child(
         col()
             .key("transcript-block")
             .gap(12.0)
-            .child(body_heading(p, "transcript-label", transcript_label))
-            .children(selecting.then(|| selection::bar(ui, p, meeting)))
-            .child(transcript(ui, p, meeting, pane.stop_pending, selecting)),
+            .child(heading)
+            .children(speakers::live_note(p, meeting))
+            .children(selecting.then(|| selection::bar(ui, p, meeting, layer)))
+            .child(transcript(
+                ui,
+                p,
+                meeting,
+                pane.stop_pending,
+                selecting,
+                layer,
+            )),
     );
     col()
         .key("meeting-detail")
@@ -391,6 +424,30 @@ pub(super) fn overflow(ui: &Ui, p: Paint, meeting: &Meeting, layer: &mut Vec<El>
         }
         items += 1;
     }
+    // Labs › Speakers in meetings: an older meeting, or another run that
+    // keeps every correction, from the audio it still has.
+    if meeting.status == Status::Complete
+        && meeting.audio_kept
+        && crate::labs::Feature::MeetingSpeakers.on(&ui.settings)
+    {
+        if meeting.speakers_running {
+            menu = menu.item(MenuItem::new(tr("Telling the speakers apart…")).disabled(true));
+        } else {
+            let id = meeting.id.clone();
+            menu = menu.item(
+                MenuItem::new(if meeting.voices.told_apart() {
+                    tr("Tell speakers apart again")
+                } else {
+                    tr("Tell speakers apart…")
+                })
+                .on_select(move |ui: &mut Ui| {
+                    ui.open = None;
+                    ask(ui, MeetingRequest::TellSpeakersApart(id.clone()));
+                }),
+            );
+        }
+        items += 1;
+    }
     if !active && !meeting.notes_running {
         if items > 0 {
             menu = menu.separator();
@@ -421,6 +478,7 @@ pub(super) fn transcript(
     meeting: &Meeting,
     stop_pending: bool,
     selecting: bool,
+    layer: &mut Vec<El>,
 ) -> El {
     let empty = |copy: &str| {
         text(copy)
@@ -455,21 +513,39 @@ pub(super) fn transcript(
         });
     }
     let mut lines = col().key("turns").gap(16.0);
+    let mut row_index = 0;
+    let filter = chips::filter(ui, meeting).filter(|_| !selecting);
     for (index, turn) in turns.iter().enumerate() {
+        if !chips::shows(meeting, turn, filter) {
+            continue;
+        }
         if selecting {
-            lines = lines.child(selection::turn_row(
-                p,
-                index,
-                turn,
-                meeting.imported,
-                ui.meetings.selection.contains(turn),
-            ));
+            // Each published line of a coalesced turn is chosen on its own,
+            // so two people's lines that read as one turn can be told apart.
+            for part in selection::parts(turn) {
+                lines = lines.child(selection::turn_row(
+                    p,
+                    row_index,
+                    &part,
+                    &speakers::label(meeting, &part),
+                    ui.meetings.selection.contains(&part),
+                ));
+                row_index += 1;
+            }
         } else {
-            lines = lines.children(turn_line(p, index, turn, meeting.imported));
+            let name = speakers::turn_name(ui, p, meeting, index, turn, layer);
+            let play = speakers::turn_play(ui, p, meeting, index, turn);
+            let mut els = turn_line(p, index, turn, name, play);
+            if chips::unclear(meeting, turn)
+                && let Some(last) = els.pop()
+            {
+                els.push(unclear_turn(p, last));
+            }
+            lines = lines.children(els);
         }
     }
     if meeting.status == Status::Recording && !stop_pending {
-        lines = lines.child(
+        lines = lines.children(speakers::live_stopped(p, meeting)).child(
             text(tr("Listening…"))
                 .key("listening")
                 .font(p.k.ty.small)
@@ -477,6 +553,20 @@ pub(super) fn transcript(
         );
     }
     lines
+}
+
+/// An unclear or overlapping turn: a quiet amber rule on its left and a
+/// faint tint, the rule on the transcript's text rail (the scroll view
+/// clips anything left of it).
+fn unclear_turn(p: Paint, turn: El) -> El {
+    let c = &p.k.c.warning;
+    turn.my(-4.0)
+        .pl(12.0)
+        .pr(8.0)
+        .py(4.0)
+        .corners([0.0, p.k.radius.sm, p.k.radius.sm, 0.0])
+        .fill(c.bg.alpha(c.bg.a * 0.6))
+        .border_sides([0.0, 0.0, 0.0, 2.0], c.icon)
 }
 
 /// A section of the detail's body (Summary, Chapters,
@@ -491,8 +581,16 @@ pub(super) fn body_heading(p: Paint, key: &str, label: &str) -> El {
 }
 
 /// One turn of a transcript: the pause before it, if any, then the speaker,
-/// the time, and the words. An imported meeting has one track: Speaker.
-pub(super) fn turn_line(p: Paint, index: usize, turn: &Turn, imported: bool) -> Vec<El> {
+/// the time, and the words. `name` says who: You, a told-apart speaker (a
+/// menu once it can be corrected), Them, or for an imported meeting's one
+/// track, Speaker.
+pub(super) fn turn_line(
+    p: Paint,
+    index: usize,
+    turn: &Turn,
+    name: El,
+    play: Option<El>,
+) -> Vec<El> {
     let mut els = Vec::new();
     if let Some(pause) = turn.pause_before_ms {
         els.push(
@@ -510,24 +608,15 @@ pub(super) fn turn_line(p: Paint, index: usize, turn: &Turn, imported: bool) -> 
                 row()
                     .key("speaker")
                     .gap(8.0)
-                    .child(
-                        text(if imported {
-                            tr("Speaker")
-                        } else if turn.mine {
-                            tr("You")
-                        } else {
-                            tr("Them")
-                        })
-                        .key("name")
-                        .font(p.k.ty.small_medium)
-                        .color(p.muted()),
-                    )
+                    .center_y()
+                    .child(name)
                     .child(
                         text(crate::meeting::format_duration(turn.start_ms))
                             .key("clock")
                             .font(p.tabular(p.meta()))
                             .color(p.faint()),
-                    ),
+                    )
+                    .children(play),
             )
             .child(
                 text(turn.text.clone())

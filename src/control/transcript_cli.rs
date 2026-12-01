@@ -175,6 +175,17 @@ pub enum MeetingsCommand {
         #[command(flatten)]
         output: crate::control::cli::Output,
     },
+    /// Who said what in a finished meeting (Labs › Speakers in meetings):
+    /// list its speakers and the lines to check, or correct them in the
+    /// running Hex, as the Meetings pane does.
+    Speakers {
+        /// An id, unique prefix, or `latest` to list; the exact id to correct.
+        id: String,
+        #[command(subcommand)]
+        action: Option<crate::control::speakers_cli::SpeakersAction>,
+        #[command(flatten)]
+        output: crate::control::cli::Output,
+    },
 }
 
 #[derive(Serialize)]
@@ -589,12 +600,18 @@ fn meeting_row(meeting: &Meeting, now: u64) -> MeetingRow<'_> {
 }
 
 fn meeting_json(meeting: &Meeting, range: OffsetRange, now: u64) -> Result<serde_json::Value> {
+    // Additive: `freshness` says whether the notes still match who said
+    // what ("current", "stale", "unknown"); `stale_warning` says so in words.
+    let freshness = meeting.notes_freshness();
     let notes = meeting.manifest.notes.as_ref().map(|notes| serde_json::json!({
         "title": notes.title, "summary": notes.summary, "generated_at_ms": notes.generated_at_ms,
+        "speakers_revision": notes.speakers_revision,
+        "freshness": freshness.map(|freshness| freshness.label()),
+        "stale_warning": crate::meeting::query::stale_notes_warning(freshness),
     }));
     let mut json = serde_json::json!({
         "version": 1, "meeting": meeting_row(meeting, now), "notes": notes,
-        "entries": meeting.entries_in(range, now)?,
+        "entries": entries_json(meeting, meeting.entries_in(range, now)?),
     });
     if range.is_bounded() {
         json["range"] = serde_json::json!({
@@ -604,8 +621,108 @@ fn meeting_json(meeting: &Meeting, range: OffsetRange, now: u64) -> Result<serde
     // Only meetings with chapters carry the field.
     if !meeting.manifest.chapters.is_empty() {
         json["chapters"] = chapters_json(meeting, now);
+        if let Some(warning) = meeting.chapters_stale_warning() {
+            json["chapters_stale_warning"] = warning.into();
+        }
+    }
+    // Only meetings whose speakers were told apart (or are being) carry
+    // these; every other field keeps its meaning.
+    if let Some(state) = speaker_state_json(meeting) {
+        json["speaker_state"] = state;
+        json["speakers"] = speakers_json(&meeting.voices);
     }
     Ok(json)
+}
+
+/// The entries as they always were, plus an `attribution` on each line a
+/// speaker was found for.
+fn entries_json<'a>(
+    meeting: &Meeting,
+    entries: impl IntoIterator<Item = &'a crate::meeting::TranscriptEntry>,
+) -> serde_json::Value {
+    entries
+        .into_iter()
+        .map(|entry| {
+            let mut json = serde_json::to_value(entry).unwrap_or_default();
+            if let Some(attribution) = meeting.voices.attribution(entry) {
+                json["attribution"] = attribution_json(&meeting.voices, entry, attribution);
+            }
+            json
+        })
+        .collect()
+}
+
+fn attribution_json(
+    voices: &crate::meeting::Voices,
+    entry: &crate::meeting::TranscriptEntry,
+    attribution: &crate::meeting::speakers::Attribution,
+) -> serde_json::Value {
+    use crate::meeting::Voice;
+    let (state, speaker) = match attribution.voice {
+        Voice::Speaker(id) => ("speaker", Some(id)),
+        Voice::Unclear => ("unclear", None),
+        Voice::Overlap => ("overlap", None),
+        Voice::Multiple => ("multiple", None),
+    };
+    let mut json = serde_json::json!({
+        "state": state,
+        "label": voices.label_of(entry).english(),
+        "provenance": attribution.provenance,
+    });
+    if let Some(speaker) = speaker {
+        json["speaker"] = speaker.into();
+    }
+    if !attribution.candidates.is_empty() {
+        json["candidates"] = attribution.candidates.clone().into();
+    }
+    json
+}
+
+fn speakers_json(voices: &crate::meeting::Voices) -> serde_json::Value {
+    voices
+        .speakers()
+        .iter()
+        .map(|speaker| {
+            serde_json::json!({
+                "id": speaker.id, "label": speaker.label.english(), "name": speaker.name,
+                "source": speaker.source, "lines": speaker.lines, "me": speaker.me,
+            })
+        })
+        .collect()
+}
+
+fn speaker_state_json(meeting: &Meeting) -> Option<serde_json::Value> {
+    use crate::meeting::speakers::State;
+    let voices = &meeting.voices;
+    // Whether a run is going is known only inside the running Hex, so a
+    // reader in another process (this CLI, `hex mcp`) doesn't claim it.
+    let state = match &voices.state {
+        State::None if voices.error.is_none() => return None,
+        State::None => "none",
+        State::Ready => "ready",
+        State::NeedsRefresh { .. } => "needs_refresh",
+        State::Ignored(_) => "ignored",
+        // Labs › Speakers in meetings: provisional labels while the call
+        // records, until the after-call pass publishes.
+        State::Live { .. } => "live",
+    };
+    let mut json = serde_json::json!({
+        "state": state, "revision": voices.revision,
+        "to_check": voices.to_check(),
+    });
+    if let Some(engine) = &voices.engine {
+        json["engine"] = engine.as_str().into();
+    }
+    if let Some(error) = &voices.error {
+        json["error"] = error.as_str().into();
+    }
+    if let State::Ignored(reason) = &voices.state {
+        json["error"] = reason.as_str().into();
+    }
+    if let State::Live { stopped: Some(why) } = &voices.state {
+        json["live_stopped"] = why.as_str().into();
+    }
+    Some(json)
 }
 
 fn chapter_json(view: &ChapterView) -> serde_json::Value {
@@ -628,7 +745,7 @@ fn chapters_json(meeting: &Meeting, now: u64) -> serde_json::Value {
 fn meeting_chapter_json(meeting: &Meeting, number: usize, now: u64) -> Result<serde_json::Value> {
     let view = meeting.chapter(number, now)?;
     let mut json = meeting_json(meeting, OffsetRange::default(), now)?;
-    json["entries"] = serde_json::to_value(&view.entries)?;
+    json["entries"] = entries_json(meeting, &view.entries);
     json["chapter"] = chapter_json(&view);
     Ok(json)
 }
@@ -638,6 +755,7 @@ fn meeting_chapters_json(meeting: &Meeting, now: u64) -> serde_json::Value {
         "version": 1, "meeting": meeting_row(meeting, now),
         "chapters": chapters_json(meeting, now),
         "refined": meeting.manifest.chapters_refined,
+        "stale_warning": meeting.chapters_stale_warning(),
     })
 }
 
@@ -723,9 +841,11 @@ fn meetings_to(
                 let text = match chapter {
                     Some(number) => {
                         let view = meeting.chapter(*number, now)?;
-                        render_subtitles(view.entries.iter(), format)
+                        render_subtitles(view.entries.iter(), &meeting.voices, format)
                     }
-                    None => render_subtitles(meeting.entries_in(range, now)?, format),
+                    None => {
+                        render_subtitles(meeting.entries_in(range, now)?, &meeting.voices, format)
+                    }
                 };
                 write!(out, "{text}")?;
                 return Ok(());
@@ -748,6 +868,14 @@ fn meetings_to(
                     Ok(())
                 }
             }
+        }
+        MeetingsCommand::Speakers {
+            id,
+            action: None,
+            output,
+        } => {
+            let meeting = resolve(&library, id)?;
+            crate::control::speakers_cli::show(&library, &meeting, output.json, &mut out)
         }
         MeetingsCommand::Chapters { id, json } => {
             let meeting = resolve(&library, id)?;
@@ -792,7 +920,10 @@ fn meetings_to(
         MeetingsCommand::Record { .. }
         | MeetingsCommand::Stop { .. }
         | MeetingsCommand::CopyLast { .. }
-        | MeetingsCommand::Delete { .. } => Err(eyre!("this command needs the running Hex")),
+        | MeetingsCommand::Delete { .. }
+        | MeetingsCommand::Speakers {
+            action: Some(_), ..
+        } => Err(eyre!("this command needs the running Hex")),
     }
 }
 
@@ -814,9 +945,10 @@ impl SubtitleFormat {
 }
 
 /// One cue per transcript entry (a speaker turn), timed by the entry's
-/// offsets from the meeting's start and labelled You or Them.
+/// offsets from the meeting's start and labelled You, Them, or the speaker.
 fn render_subtitles<'a>(
     entries: impl IntoIterator<Item = &'a crate::meeting::TranscriptEntry>,
+    voices: &crate::meeting::Voices,
     format: SubtitleFormat,
 ) -> String {
     let mut out = String::new();
@@ -832,9 +964,15 @@ fn render_subtitles<'a>(
         number += 1;
         let start = entry.start_ms;
         let end = entry.end_ms.max(start);
-        let speaker = entry.source.label();
+        // The label every reader uses: a line never told apart reads You
+        // or Them as before, and an imported file's one track Speaker.
+        let speaker = cue_text(&voices.label_of(entry).english()).replace('\n', " ");
         match format {
             SubtitleFormat::Srt => {
+                // SRT has no escaping and players read <i>, <b>, <font>:
+                // a typed name keeps its look with angle quotes instead of
+                // turning into markup.
+                let speaker = speaker.replace('<', "‹").replace('>', "›");
                 out.push_str(&format!(
                     "{number}\n{} --> {}\n{speaker}: {text}\n\n",
                     subtitle_time(start, ','),
@@ -843,6 +981,11 @@ fn render_subtitles<'a>(
             }
             SubtitleFormat::Vtt => {
                 let text = text
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                // A name can't close the voice tag or start markup.
+                let speaker = speaker
                     .replace('&', "&amp;")
                     .replace('<', "&lt;")
                     .replace('>', "&gt;");

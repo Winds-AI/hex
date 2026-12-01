@@ -1,0 +1,425 @@
+[
+ {
+  "name": "order: three agreeing line facts [0,4] [3,7] [6,10]; the ends are two distinct lines, so voice 1 is named A in every order",
+  "fn": "name_voices",
+  "permute": true,
+  "facts": [
+   {
+    "kind": "line",
+    "start": 0,
+    "end": 4,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 3,
+    "end": 7,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 6,
+    "end": 10,
+    "person": "A"
+   }
+  ],
+  "evidence": [
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   }
+  ],
+  "expect": {
+   "names": {
+    "1": "A"
+   },
+   "conflicts": {}
+  }
+ },
+ {
+  "name": "order: overlapping chain with no two distinct lines names nothing in every order",
+  "fn": "name_voices",
+  "permute": true,
+  "facts": [
+   {
+    "kind": "line",
+    "start": 0,
+    "end": 4,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 3,
+    "end": 7,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 2,
+    "end": 6,
+    "person": "A"
+   }
+  ],
+  "evidence": [
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   }
+  ],
+  "expect": {
+   "names": {},
+   "conflicts": {}
+  }
+ },
+ {
+  "name": "order: touching lines [0,4] and [4,8] do not overlap: two distinct lines",
+  "fn": "name_voices",
+  "permute": true,
+  "facts": [
+   {
+    "kind": "line",
+    "start": 0,
+    "end": 4,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 4,
+    "end": 8,
+    "person": "A"
+   }
+  ],
+  "evidence": [
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   }
+  ],
+  "expect": {
+   "names": {
+    "1": "A"
+   },
+   "conflicts": {}
+  }
+ },
+ {
+  "name": "order: a rename for B and two lines for A on one voice are a conflict in every order",
+  "fn": "name_voices",
+  "permute": true,
+  "facts": [
+   {
+    "kind": "line",
+    "start": 0,
+    "end": 4,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 10,
+    "end": 14,
+    "person": "A"
+   },
+   {
+    "kind": "voice",
+    "start": 20,
+    "end": 25,
+    "person": "B"
+   }
+  ],
+  "evidence": [
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   }
+  ],
+  "expect": {
+   "names": {},
+   "conflicts": {
+    "1": [
+     "A",
+     "B"
+    ]
+   }
+  }
+ },
+ {
+  "name": "threshold boundary: cosine 0.5500 votes, 0.5499 does not (comparison on the rounded evidence value, >=)",
+  "fn": "name_voices",
+  "permute": false,
+  "facts": [
+   {
+    "kind": "line",
+    "start": 0,
+    "end": 4,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 10,
+    "end": 14,
+    "person": "A"
+   }
+  ],
+  "evidence": [
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.55,
+    "problem": null
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.55,
+    "problem": null
+   }
+  ],
+  "expect": {
+   "names": {
+    "1": "A"
+   },
+   "conflicts": {}
+  }
+ },
+ {
+  "name": "threshold boundary: cosine 0.5499",
+  "fn": "name_voices",
+  "permute": false,
+  "facts": [
+   {
+    "kind": "line",
+    "start": 0,
+    "end": 4,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 10,
+    "end": 14,
+    "person": "A"
+   }
+  ],
+  "evidence": [
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.5499,
+    "problem": null
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.55,
+    "problem": null
+   }
+  ],
+  "expect": {
+   "names": {},
+   "conflicts": {}
+  }
+ },
+ {
+  "name": "incomparable evidence (another embedder, other dimension, stale generation) votes for nothing and is a question",
+  "fn": "name_voices",
+  "permute": true,
+  "facts": [
+   {
+    "kind": "line",
+    "start": 0,
+    "end": 4,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 10,
+    "end": 14,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 20,
+    "end": 24,
+    "person": "A"
+   }
+  ],
+  "evidence": [
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": null,
+    "problem": "embedder_mismatch"
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": null,
+    "problem": "dimension_mismatch"
+   }
+  ],
+  "expect": {
+   "names": {},
+   "conflicts": {},
+   "questions": [
+    {
+     "start": 0,
+     "end": 4,
+     "reason": "embedder_mismatch"
+    },
+    {
+     "start": 20,
+     "end": 24,
+     "reason": "dimension_mismatch"
+    }
+   ]
+  }
+ },
+ {
+  "name": "incomparable evidence on one fact does not stop two other distinct facts naming the voice",
+  "fn": "name_voices",
+  "permute": true,
+  "facts": [
+   {
+    "kind": "line",
+    "start": 0,
+    "end": 4,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 10,
+    "end": 14,
+    "person": "A"
+   },
+   {
+    "kind": "line",
+    "start": 20,
+    "end": 24,
+    "person": "A"
+   }
+  ],
+  "evidence": [
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": null,
+    "problem": "embedder_mismatch"
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   },
+   {
+    "dominant": 1,
+    "share": 1.0,
+    "one_person": true,
+    "clean_sec": 5.0,
+    "cos": 0.8,
+    "problem": null
+   }
+  ],
+  "expect": {
+   "names": {
+    "1": "A"
+   },
+   "conflicts": {}
+  }
+ }
+]

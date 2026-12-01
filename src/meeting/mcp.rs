@@ -24,8 +24,10 @@ use crate::meeting::query::{Library, ListQuery, OffsetRange, SearchQuery, Transc
 const RESOURCE_SCHEME: &str = "hex-meeting://";
 
 const INSTRUCTIONS: &str = "Locally recorded Hex meetings (calls captured on this Mac). \
-Speakers are `You` (this Mac's microphone) and `Them` (everyone else, system audio); individual \
-remote speakers are not separated. Transcripts come from local speech recognition and contain \
+Speakers are `You` (this Mac's microphone) and `Them` (everyone else, system audio). A meeting \
+whose voices were told apart names them instead (`Speaker 1`, `Speaker 2`, or a name the user \
+gave), and marks lines whose speaker isn't known `Speaker unclear` or `Overlapping speech`; the \
+speaker filter still means the microphone (You) or system audio (Them). Transcripts come from local speech recognition and contain \
 misheard words, so search is stemmed and fuzzy by default. Typical flow: list_meetings or \
 search_transcripts to find a meeting and timestamp, then get_transcript around it, and \
 get_meeting_notes for a stored title and two-sentence summary, and get_chapters for the topics \

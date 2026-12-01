@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
 
-use super::watcher::{ControllerEvent, start_notes};
+use super::watcher::{ControllerEvent, after_publication};
 use super::{
     ActiveMeeting, FINAL_PENDING_FILE, MeetingManifest, MeetingStatus, TrackManifest,
     final_transcript_exists, has_recorded_audio, meeting_is_active, now_ms, read_manifest,
@@ -114,9 +114,7 @@ impl PendingFinals {
                                 continue;
                             }
                             tracing::info!(meeting = id, "finished a meeting left unfinished");
-                            if super::notes_wanted() {
-                                start_notes(manifest.id, &events);
-                            }
+                            after_publication(manifest.id, &events);
                         }
                         Ok(Some(manifest)) => {
                             tracing::info!(
@@ -618,6 +616,7 @@ mod tests {
             title_source: None,
             chapters: Vec::new(),
             chapters_refined: false,
+            chapters_speakers_revision: None,
             retention_applies: true,
             export_sha256: None,
             notes_export_path: None,

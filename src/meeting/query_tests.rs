@@ -917,24 +917,28 @@ fn imported_meetings_render_speaker_consistently_across_export_query_chapters_an
             start_ms: 0,
         }],
         chapters_refined: true,
+        chapters_speakers_revision: None,
         retention_applies: false,
         audio_removed_at_ms: None,
         imported: true,
     };
     let entries = vec![
         TranscriptEntry {
+            voice: None,
             source: MeetingSource::System,
             start_ms: 1_000,
             end_ms: 2_000,
             text: "  Hello   ".into(),
         },
         TranscriptEntry {
+            voice: None,
             source: MeetingSource::System,
             start_ms: 3_000,
             end_ms: 4_000,
             text: ", welcome to the podcast.".into(),
         },
         TranscriptEntry {
+            voice: None,
             source: MeetingSource::Microphone,
             start_ms: 10_000,
             end_ms: 12_000,

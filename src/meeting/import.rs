@@ -122,6 +122,7 @@ pub(crate) fn import(source: &Path) -> Result<MeetingManifest> {
             title_source: None,
             chapters: Vec::new(),
             chapters_refined: false,
+            chapters_speakers_revision: None,
             retention_applies: true,
             export_sha256: None,
             notes_export_path: None,

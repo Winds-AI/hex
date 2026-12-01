@@ -177,6 +177,15 @@ const PATHS: &[(&str, &str)] = &[
     ("meetings", "Window/Meetings/Meetings"),
     ("meetings-recording", "Window/Meetings/Recording"),
     ("meetings-chapters", "Window/Meetings/Chapters"),
+    ("meetings-speakers", "Window/Meetings/Speakers"),
+    ("meetings-speaker-rename", "Window/Meetings/Rename speaker"),
+    ("meetings-speaker-menu", "Window/Meetings/Speaker menu"),
+    ("meetings-people", "Window/Meetings/People"),
+    ("meetings-speaker-turn", "Window/Meetings/Who said this"),
+    (
+        "meetings-speaker-give",
+        "Window/Meetings/Give lines to a speaker",
+    ),
     ("meetings-actions", "Window/Meetings/Actions menu"),
     ("meetings-rename", "Window/Meetings/Rename"),
     ("meetings-delete", "Window/Meetings/Delete"),
@@ -289,6 +298,7 @@ const PATHS: &[(&str, &str)] = &[
     ("mac-labs-screenshots", "Window/General/Labs screenshots"),
     ("mac-labs-category", "Window/General/Labs category"),
     ("mac-labs-search", "Window/General/Labs search"),
+    ("mac-labs-meeting-speakers", "Window/General/Labs speakers"),
     ("mac-labs-settings", "Window/General/Labs settings"),
     ("mac-labs-yolo-mode", "Window/General/Labs YOLO mode"),
     (

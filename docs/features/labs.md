@@ -330,6 +330,13 @@ Feature             Pane  Toggle (settings.json, hex settings)   On: what it doe
 │                                        or one app; a chosen source that isn't there records silence until it returns,
 │                                        a chosen source never falls back to all audio, and another choice applies
 │                                        mid-recording (see meetings.md)
+├── Speakers in meetings no labs.meeting_speakers (every OS with Meetings)
+│                                        after final publication, both tracks are told apart into voices on this computer by
+│                                        a child process (`hex speaker-worker`, Sortformer 4spk v2.1 Q8_0, 140 MB, SHA-256
+│                                        pinned); lines read Speaker 1, Speaker 2, … or unclear; stable speaker ids survive
+│                                        reruns; corrected in the pane; stored in speakers.json, the transcript never rewritten
+│                                        // checks: meeting::speakers tests (store, crash points, stale lines, late results,
+│                                        // versions, projection, engines); the ignored a_real_call_… test
 ├── Restore clipboard on GNOME no labs.gnome_clipboard_restore (Linux) on a Wayland desktop without data-control (GNOME), a paste snapshots and restores
 │                                        the clipboard through XWayland, only while this user's Xwayland already runs; never starts it (#1111)
 ├── Transform typed text no labs.typed_text + typed_text_hotkey (Linux) Settings › Output shows a Typed text section whose shortcut is unbound by
@@ -4586,6 +4593,95 @@ vocabulary list itself (rewriting and search), and Linux's Terminal paste.
   and `meeting_audio_source_lists_all_audio_and_keeps_a_missing_choice_visible`
   ([rune_ui/tests/panes.rs](../../src/rune_ui/tests/panes.rs)); not observed on a
   real PipeWire session or on macOS or Windows hardware.
+- Speakers in meetings (every OS, with Meetings on): after a meeting's final
+  transcript is published, Hex tells the voices on both tracks apart on this
+  computer and labels their lines **Speaker 1**, **Speaker 2**, and so on,
+  instead of **Them**, or **Speaker unclear** / **Overlapping speech** with
+  their candidates when it can't tell (a line is a voice's only when that voice
+  spoke at least 70 % of its voiced time and the engine's own confidence, when
+  it gives one, is at least 0.5). Its toggle is `labs.meeting_speakers` (off by
+  default). Turning it on downloads the Sortformer 4spk v2.1 Q8_0 model
+  (140 MB, size and SHA-256 pinned in `SPEAKER_MODEL_ARTIFACT`,
+  [transcription/models.rs](../../src/transcription/models.rs)).
+  **Engine boundary.** Every engine runs as a child process speaking the
+  speaker worker protocol (newline-delimited JSON: ready, load, analyze with
+  queued/started/progress/result/cancelled, live tracks with final and
+  provisional spans and relabels, shutdown;
+  [meeting/speakers/engine.rs](../../src/meeting/speakers/engine.rs),
+  [worker.rs](../../src/meeting/speakers/worker.rs)). Hex's Sortformer is
+  served by `hex speaker-worker`
+  ([serve.rs](../../src/meeting/speakers/serve.rs)); `HEX_SPEAKER_ENGINE`
+  names another worker. The child runs in its own process group, which is
+  stopped (SIGSTOP) while dictation captures or transcribes and resumed after,
+  killed and reaped on every exit (result, cancel, error, ten minutes of
+  silence, a line over 32 MiB, Hex quitting); stderr's tail goes into the
+  error. One queue ([job.rs](../../src/meeting/speakers/job.rs)) runs one
+  meeting at a time across all meetings and reports progress; notes wait for a
+  meeting's speakers at most five minutes.
+  **During the call.** With `hexspk-worker` and its models installed, a
+  recording also streams the system track to the worker's live mode
+  ([live.rs](../../src/meeting/speakers/live.rs)) and the live transcript
+  labels call lines **Speaker 1**, **Speaker 2**, … (or **Speaker unclear**;
+  **Them** before any evidence; the microphone stays **You**) under one note
+  that they can change after the call. Capture never waits for it, at most
+  30 s of audio waits for the engine, dictation pauses it, and a worker that
+  dies is started again once with the voices so far as seeds; past any of
+  that the pane says once that labels finish after the call. After Stop the
+  live labels stay until the after-call pass publishes; a voice that is the
+  same voice keeps its live number. See meetings.md, Speakers during the
+  call.
+  **Storage.** Results and corrections live in `speakers.json` beside the
+  transcript ([store.rs](../../src/meeting/speakers/store.rs)): schema 2
+  (version 1 reads as 2), written atomically by one writer, validated on load,
+  bound to each line by its exact span and a digest of its words. It keeps the
+  timed spans with the engine's confidence, each voice's embedding and the
+  embedding model, review items, the export journal, and the speakers revision
+  the notes saw. A newer, damaged, or inconsistent file is ignored and never
+  overwritten. The transcript, `transcript.md`, the manifest, and the audio
+  are never rewritten for speakers.
+  **Identity.** Meeting speakers have stable ids that are never reused (the
+  high-water mark never goes down). A run's voices are reconciled with them
+  against the previous analysis as the engine heard it, by the time each voice
+  spoke, never against the corrected view, so corrections replay unchanged
+  over any rerun and Undo takes back the same operation
+  ([assign.rs](../../src/meeting/speakers/assign.rs) `reconcile`). A speaker
+  made by a correction is never taken over by a voice. When a new run splits
+  or merges a speaker the user confirmed, Hex doesn't guess: the speaker keeps
+  its id and lines and the pane asks which voice is them. Labels number
+  speakers without gaps even where ids skip.
+  **Labels.** Every reader uses one projection
+  ([projection.rs](../../src/meeting/speakers/projection.rs)), including Copy
+  all (the exported file only while it is Hex's current copy), subtitles,
+  chapter refinement, and the debug show. **You** is a default label for the
+  microphone's one voice, never an override: a line the user gave someone,
+  an unclear line, and "Not me" are kept. Names replay in order, so Clear name
+  clears a name that came with a merge.
+  **Pane.** Corrections are offered for every finished meeting while the Lab
+  is on, with or without decided speakers, a model, or audio, and during a
+  rerun: a turn's name asks "Who said this?" (its candidate voices first, then
+  New speaker), Select lines picks single lines even inside a coalesced turn,
+  a speaker's row renames it or makes it the same person as another, clears
+  its name, or marks it as the user, and Undo takes the latest correction
+  back, from the file. A running analysis shows its progress and Stop. A
+  summary written before a correction says so and offers Regenerate summary.
+  With the Lab off saved speakers stay readable, and corrections are refused
+  in the pane and through `hex meetings speakers`. ⋯ › Tell speakers apart…
+  runs an older meeting whose audio is kept.
+  **Writers.** Rename, audio expiry, and the export rewrite share one manifest
+  writer lock, and each manifest write uses its own temporary file. The
+  exported Markdown's `## Transcript` section follows only while it is still
+  the copy Hex wrote; a revision is marked exported only once written, a
+  failure is kept and retried, and the new copy's checksum is journalled so a
+  crash between writing it and the manifest recording it is recovered.
+  Checks: the `meeting::speakers::tests` suite
+  ([tests.rs](../../src/meeting/speakers/tests.rs) with `identity_tests`,
+  `repair_tests`, `engine_tests`, `projection_tests`), the pane tests in
+  [rune_ui/tests/panes.rs](../../src/rune_ui/tests/panes.rs) from
+  `a_meeting_with_no_decided_speaker_still_offers_who_said_this…` to
+  `selected_lines_go_to_a_speaker_without_the_delete_lab`, the ignored
+  `a_real_call_is_transcribed_and_its_voices_told_apart`, and the goldens
+  `meetings-speakers` and `meetings-speaker-{menu,turn,give}`; see
+  [meetings.md](meetings.md) for what ran on which audio.
 - Import audio (macOS): Meetings offers **Import audio…** beside Start
   recording. A local WAV, M4A, MP3, AIFF, or CAF file is decoded to 16 kHz
   mono float WAV by the AVFoundation bridge, then transcribed with the

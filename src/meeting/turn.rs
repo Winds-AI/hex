@@ -1,4 +1,4 @@
-use super::TranscriptEntry;
+use super::{MeetingSource, TranscriptEntry};
 
 /// Adjacent entries from the same speaker within this pause form one turn.
 pub(crate) const TURN_GAP_MS: u64 = 3_000;
@@ -25,12 +25,34 @@ pub(crate) struct CoalescedTurns {
     pub stopped_at: Option<usize>,
 }
 
+impl TranscriptEntry {
+    /// A line as a transcriber publishes it, with no speaker: readers
+    /// attribute lines from `speakers.json` (Labs › Speakers in meetings).
+    pub(super) fn new(source: MeetingSource, start_ms: u64, end_ms: u64, text: String) -> Self {
+        Self {
+            voice: None,
+            source,
+            start_ms,
+            end_ms,
+            text,
+        }
+    }
+}
+
 /// Coalesces adjacent same-speaker entries within `TURN_GAP_MS` (3 s) using
 /// the canonical spacing/punctuation join rules.
 pub fn coalesce_transcript(
     entries: impl IntoIterator<Item = TranscriptEntry>,
 ) -> Vec<TranscriptEntry> {
     coalesce_with_options(entries, TurnOptions::default()).turns
+}
+
+/// Whether two adjacent entries with `voice` belong to the same single speaker
+/// and may be merged into one displayed turn. Unclear, overlapping, and
+/// multi-speaker entries stay separate so distinct people are never glued into
+/// one chunk.
+pub(crate) fn can_coalesce_voice(voice: Option<super::speakers::Voice>) -> bool {
+    matches!(voice, None | Some(super::speakers::Voice::Speaker(_)))
 }
 
 /// Coalesces adjacent same-speaker entries within `TURN_GAP_MS` (3 s),
@@ -57,6 +79,8 @@ pub(crate) fn coalesce_with_options(
         }
         let can_merge = turns.last().is_some_and(|turn| {
             turn.source == entry.source
+                && turn.voice == entry.voice
+                && can_coalesce_voice(turn.voice)
                 && entry.start_ms.saturating_sub(turn.end_ms) <= TURN_GAP_MS
                 && options
                     .max_words
@@ -117,6 +141,7 @@ mod tests {
 
     fn entry(source: MeetingSource, start_ms: u64, end_ms: u64, text: &str) -> TranscriptEntry {
         TranscriptEntry {
+            voice: None,
             source,
             start_ms,
             end_ms,
@@ -209,5 +234,20 @@ mod tests {
         assert_eq!(result.turns.len(), 1);
         assert_eq!(result.turns[0].text, "First line here. Second line here.");
         assert_eq!(result.stopped_at, Some(2));
+    }
+
+    #[test]
+    fn never_coalesces_unclear_overlap_or_multiple_entries() {
+        use super::super::speakers::Voice;
+        for voice in [Voice::Unclear, Voice::Overlap, Voice::Multiple] {
+            let mut a = entry(MeetingSource::System, 0, 1_000, "First speaker.");
+            let mut b = entry(MeetingSource::System, 1_200, 2_200, "Second speaker.");
+            a.voice = Some(voice);
+            b.voice = Some(voice);
+            let turns = coalesce_transcript([a, b]);
+            assert_eq!(turns.len(), 2, "{voice:?} entries must stay separate");
+            assert_eq!(turns[0].text, "First speaker.");
+            assert_eq!(turns[1].text, "Second speaker.");
+        }
     }
 }

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::generator::{self, GeneratedChapter, GenerationError};
 use super::{
-    MeetingManifest, TranscriptEntry, TranscriptReader, coalesce_transcript, display_title,
+    MeetingManifest, TranscriptEntry, TranscriptReader, Voices, coalesce_transcript, display_title,
     format_duration, read_manifest, write_manifest,
 };
 
@@ -103,14 +103,15 @@ pub fn chapter_entries(
         .collect()
 }
 
-/// One chapter as Markdown for copying: its name, its line, and its turns.
-pub fn section_markdown(chapter: &Chapter, entries: &[TranscriptEntry], imported: bool) -> String {
+/// One chapter as Markdown for copying: its name, its line, and its turns,
+/// labelled by `voices` (attributed entries name their speakers).
+pub fn section_markdown(chapter: &Chapter, entries: &[TranscriptEntry], voices: &Voices) -> String {
     let mut markdown = format!("## {}\n\n", chapter.title.trim());
     if !chapter.summary.trim().is_empty() {
         markdown.push_str(chapter.summary.trim());
         markdown.push_str("\n\n");
     }
-    markdown.push_str(&super::transcript_markdown_with(entries, imported));
+    markdown.push_str(&super::transcript_markdown(voices, entries));
     markdown.trim_end().to_string()
 }
 
@@ -122,11 +123,12 @@ pub fn section_for_id(id: &str, index: usize) -> Result<String> {
         .chapters
         .get(index)
         .ok_or_else(|| eyre!("the meeting has no chapter {}", index + 1))?;
-    let entries = TranscriptReader::default().read(id)?;
+    let mut entries = TranscriptReader::default().read(id)?;
+    let voices = super::delta::attributed(&manifest, &mut entries)?;
     Ok(section_markdown(
         chapter,
         &chapter_entries(&entries, &manifest.chapters, index),
-        manifest.imported,
+        &voices,
     ))
 }
 
@@ -677,7 +679,12 @@ pub(super) struct Refinement {
 /// previous chapter's start and before the next one's, nearest first within
 /// `max_chars`. Lines are not joined into turns, since a topic often
 /// changes between two lines of one speaker.
-fn sections(entries: &[TranscriptEntry], chapters: &[Chapter], max_chars: usize) -> Vec<Section> {
+fn sections(
+    entries: &[TranscriptEntry],
+    voices: &super::Voices,
+    chapters: &[Chapter],
+    max_chars: usize,
+) -> Vec<Section> {
     let mut lines = entries
         .iter()
         .filter(|entry| !entry.text.trim().is_empty())
@@ -706,7 +713,9 @@ fn sections(entries: &[TranscriptEntry], chapters: &[Chapter], max_chars: usize)
                         "L{} [{}] {}: {}",
                         index + 1,
                         format_duration(entry.start_ms),
-                        entry.source.label(),
+                        // Who said it as every reader labels it (Labs ›
+                        // Speakers in meetings), You and Them otherwise.
+                        voices.label_of(entry),
                         truncate_words(entry.text.trim(), REFINE_LINE_CHARS)
                     ),
                 })
@@ -787,8 +796,10 @@ fn split(section: &Section, about_next: &[i64], live_ms: u64, after_ms: u64) -> 
 /// that agrees with it best. A failed or refused call keeps its boundary;
 /// the pass fails only when every call does. `proceed` runs before each
 /// call; when it returns false the whole pass fails, so nothing is kept.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn refine(
     entries: &[TranscriptEntry],
+    voices: &super::Voices,
     chapters: &[Chapter],
     max_chars: usize,
     timeout: Duration,
@@ -805,7 +816,7 @@ pub(super) fn refine(
     };
     let mut first_error = None;
     let mut answered = false;
-    for section in sections(entries, chapters, max_chars) {
+    for section in sections(entries, voices, chapters, max_chars) {
         if !proceed() {
             return Err(eyre!("the boundary pass stopped"));
         }
@@ -867,8 +878,11 @@ fn refine_meeting_with(
         return;
     }
     let started = Instant::now();
+    let mut attributed = entries.to_vec();
+    let voices = super::speakers::attribute(directory, manifest.imported, &mut attributed);
     let result = refine(
-        entries,
+        &attributed,
+        &voices,
         &manifest.chapters,
         max_chars,
         REFINE_TIMEOUT,
@@ -892,20 +906,24 @@ fn refine_meeting_with(
         prompt_chars = refinement.prompt_chars,
         "refined meeting chapters"
     );
-    // Re-read so concurrent manifest updates are not lost.
+    // Re-read so concurrent manifest updates are not lost, under the
+    // manifest writer lock so a rename meanwhile isn't written over.
+    let _manifest = super::hold_manifest();
     let Ok(mut manifest) = read_manifest(directory) else {
         return;
     };
     let previous = display_title(&manifest);
     manifest.chapters = refinement.chapters;
     manifest.chapters_refined = true;
-    retitle_export(&mut manifest, &previous);
+    manifest.chapters_speakers_revision = Some(voices.revision);
+    super::speakers::recognize_export(directory, &mut manifest);
+    retitle_export(&mut manifest, &previous, directory);
     if let Err(error) = write_manifest(directory, &manifest) {
         tracing::warn!(%error, meeting = manifest.id, "could not record refined chapters");
     }
 }
 
-pub(super) fn retitle_export(manifest: &mut MeetingManifest, previous: &str) {
+pub(super) fn retitle_export(manifest: &mut MeetingManifest, previous: &str, directory: &Path) {
     let title = display_title(manifest);
     if title != previous
         && let Some(path) = manifest.export_path.clone().filter(|path| path.exists())
@@ -924,7 +942,8 @@ pub(super) fn retitle_export(manifest: &mut MeetingManifest, previous: &str) {
             &title,
             crate::app_settings::meeting_descriptive_filenames(),
         );
-        super::notes_file::refresh(manifest);
+        let warning = super::speakers::notes_warning(directory, manifest);
+        super::notes_file::refresh(manifest, warning);
     }
 }
 
@@ -1075,6 +1094,7 @@ pub fn chapters_file(path: &Path) -> Result<String> {
     let started = Instant::now();
     let refinement = refine(
         &entries,
+        &super::Voices::none(false),
         &state.chapters,
         super::notes::excerpt_budget(generator::context_tokens(), REFINE_EXCERPT_CHARS),
         REFINE_TIMEOUT,

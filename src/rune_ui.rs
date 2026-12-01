@@ -618,6 +618,12 @@ enum Menu {
     Variant,
     /// The selected meeting's overflow menu.
     MeetingActions,
+    /// A meeting speaker's menu (Labs › Speakers in meetings), by its id.
+    SpeakerActions(u32),
+    /// "Who said this?" on a transcript turn, by its index.
+    TurnSpeaker(usize),
+    /// "Give to" for the selected transcript lines.
+    SelectionSpeaker,
     /// The calendars meeting reminders read.
     Calendars,
     /// The transformations a mode can add (the Modes pane).
@@ -1330,7 +1336,7 @@ fn local_meetings(ui: &mut Ui) -> bool {
         && meetings::available(ui)
         && let Some(listed) = ui.meetings.local.meetings()
     {
-        ui.meetings.adopt(listed);
+        meetings::adopt(ui, listed);
         changed = true;
     }
     match ui.meetings.local.chosen_folder() {
@@ -1386,7 +1392,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
             && (ui.pane == Pane::Modes || platform_settings::summary_model_shown(ui))
             && ui.window.as_ref().is_some_and(rune::AppHandle::is_visible),
     );
-    changed |= history::poll(ui);
+    changed |= history::poll(ui) | meetings::speakers::poll_sample(ui);
     #[cfg(hex_capture)]
     let mut changed = scrawl::poll_list(ui) | changed;
     #[cfg(all(target_os = "macos", hex_capture))]
@@ -1449,7 +1455,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
         && meetings::available(ui)
         && let Some(listed) = ui.host.meetings()
     {
-        ui.meetings.adopt(listed);
+        meetings::adopt(ui, listed);
         changed = true;
     }
     #[cfg(not(target_os = "macos"))]

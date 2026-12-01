@@ -730,6 +730,11 @@ pub(super) const KEYS: &[Key] = &[
         "Labs: the meeting recording indicator stays on the display it was dragged to, in the corner nearest where it was let go, instead of only the primary display (macOS and Windows)",
     ),
     key(
+        "labs.meeting_speakers",
+        Kind::Bool,
+        "Labs: after a meeting, Hex tells the other voices apart on this computer and labels their lines Speaker 1, Speaker 2, and so on; downloads a speaker model when turned on",
+    ),
+    key(
         "labs.output_fixes",
         Kind::Bool,
         "Labs: Output's Try card offers Vocabulary and Fix this, which copies an agent prompt naming the wrong result",
@@ -1151,6 +1156,7 @@ pub(super) const NEEDS: &[(&str, &str)] = &[
     ("labs.stop_any_call_recording", "meetings"),
     ("labs.meeting_microphone_mute", "meetings"),
     ("labs.meeting_indicator_display", "meetings"),
+    ("labs.meeting_speakers", "meetings"),
     ("experimental.hex_microphone", "fun"),
     ("typed_text_hotkey", "typed_text"),
     ("show_dock_icon", "dock_icon"),

@@ -713,18 +713,21 @@ fn subtitles_render_speaker_turns_as_srt_and_vtt_cues() {
     use crate::meeting::{MeetingSource, TranscriptEntry};
     let entries = [
         TranscriptEntry {
+            voice: None,
             source: MeetingSource::Microphone,
             start_ms: 5_500,
             end_ms: 8_000,
             text: "Hello <there> & welcome.".into(),
         },
         TranscriptEntry {
+            voice: None,
             source: MeetingSource::System,
             start_ms: 3_725_042,
             end_ms: 3_725_000,
             text: "First line\n\n  \nsecond --> line".into(),
         },
         TranscriptEntry {
+            voice: None,
             source: MeetingSource::System,
             start_ms: 3_800_000,
             end_ms: 3_801_000,
@@ -732,12 +735,20 @@ fn subtitles_render_speaker_turns_as_srt_and_vtt_cues() {
         },
     ];
     assert_eq!(
-        render_subtitles(&entries, SubtitleFormat::Srt),
+        render_subtitles(
+            &entries,
+            &crate::meeting::Voices::none(false),
+            SubtitleFormat::Srt
+        ),
         "1\n00:00:05,500 --> 00:00:08,000\nYou: Hello <there> & welcome.\n\n\
          2\n01:02:05,042 --> 01:02:05,042\nThem: First line\nsecond -> line\n\n"
     );
     assert_eq!(
-        render_subtitles(&entries, SubtitleFormat::Vtt),
+        render_subtitles(
+            &entries,
+            &crate::meeting::Voices::none(false),
+            SubtitleFormat::Vtt
+        ),
         "WEBVTT\n\n\
          00:00:05.500 --> 00:00:08.000\n<v You>Hello &lt;there&gt; &amp; welcome.\n\n\
          01:02:05.042 --> 01:02:05.042\n<v Them>First line\nsecond -&gt; line\n\n"
@@ -746,12 +757,51 @@ fn subtitles_render_speaker_turns_as_srt_and_vtt_cues() {
 }
 
 #[test]
+fn subtitles_label_an_imported_track_speaker_and_keep_a_typed_name_out_of_markup() {
+    use crate::meeting::speakers::{Heard, preview};
+    use crate::meeting::{MeetingSource, TranscriptEntry};
+    let entry = |start_ms: u64| TranscriptEntry {
+        voice: None,
+        source: MeetingSource::System,
+        start_ms,
+        end_ms: start_ms + 1_000,
+        text: "Hi.".into(),
+    };
+    // An imported file's one track, never told apart, reads Speaker.
+    let imported = [entry(0)];
+    assert!(
+        render_subtitles(
+            &imported,
+            &crate::meeting::Voices::none(true),
+            SubtitleFormat::Vtt
+        )
+        .contains("<v Speaker>Hi.")
+    );
+    // A name typed with markup is shown, not interpreted, in SRT and VTT.
+    let mut named = [entry(0)];
+    let voices = preview(
+        &mut named,
+        false,
+        |_, _| Some(Heard::Speaker(1)),
+        &[(1, "<i>Ana</i>")],
+    );
+    let srt = render_subtitles(&named, &voices, SubtitleFormat::Srt);
+    assert!(srt.contains("‹i›Ana‹/i›: Hi."), "{srt}");
+    let vtt = render_subtitles(&named, &voices, SubtitleFormat::Vtt);
+    assert!(vtt.contains("<v &lt;i&gt;Ana&lt;/i&gt;>Hi."), "{vtt}");
+}
+
+#[test]
 fn subtitles_follow_the_range_and_need_the_labs_toggle() {
     let library =
         Library::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meetings"));
     let meeting = library.meeting("1790000500000-1002").unwrap();
     let range = OffsetRange::parse(Some("0:06"), Some("14")).unwrap();
-    let srt = render_subtitles(meeting.entries_in(range, NOW).unwrap(), SubtitleFormat::Srt);
+    let srt = render_subtitles(
+        meeting.entries_in(range, NOW).unwrap(),
+        &meeting.voices,
+        SubtitleFormat::Srt,
+    );
     assert!(srt.starts_with("1\n00:00:05,500 --> "), "{srt}");
     assert!(srt.contains("\n2\n00:00:13,000 --> "), "{srt}");
     assert!(srt.contains("You: Performance profiling"), "{srt}");

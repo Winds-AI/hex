@@ -126,6 +126,7 @@ static FOCUS: OnceLock<RwLock<Option<ContextSnapshot>>> = OnceLock::new();
 
 thread_local! {
     static DICTATING: Cell<bool> = const { Cell::new(false) };
+    static MEETING: Cell<bool> = const { Cell::new(false) };
     /// Labs › Words on screen's terms for the capture this thread is
     /// transcribing, set by [`for_capture`]; empty for a job that has none.
     static SCREEN_TERMS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -154,6 +155,20 @@ pub(crate) fn for_dictation<R>(work: impl FnOnce() -> R) -> R {
     work()
 }
 
+/// Runs `work` as a meeting's transcription on this thread: its runs also
+/// boost remembered People names (after the user's explicit vocabulary, so
+/// explicit terms always win the bias/prompt budget).
+pub(crate) fn for_meeting<R>(work: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MEETING.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(MEETING.with(|flag| flag.replace(true)));
+    work()
+}
+
 /// Runs one dictation's inference with the terms Labs › Words on screen
 /// read from its window. The terms belong to that run alone: a nested run
 /// restores the outside value, and a job with none clears it, so a meeting or
@@ -174,10 +189,21 @@ pub(crate) fn for_capture<R>(terms: &[String], work: impl FnOnce() -> R) -> R {
 /// The focused mode's own terms first, so the bias cap keeps them, then the
 /// shared list, then the terms this capture read from its window, each term
 /// once. Screen terms are lowest priority because they change with every
-/// window, and only a dictation hears them.
+/// window, and only a dictation hears them. During a meeting transcription
+/// ([`for_meeting`]), remembered People names append after the shared list.
 fn transcription_entries() -> Vec<VocabularyEntry> {
     let shared = entries();
     if !DICTATING.with(Cell::get) {
+        if MEETING.with(Cell::get) {
+            let names: Vec<String> = crate::meeting::speakers::list_people()
+                .into_iter()
+                .map(|person| person.name)
+                .collect();
+            let people = people_entries(&names);
+            if !people.is_empty() {
+                return merged(&shared, &people);
+            }
+        }
         return shared;
     }
     let focused = FOCUS
@@ -200,6 +226,67 @@ fn transcription_entries() -> Vec<VocabularyEntry> {
         return shared;
     }
     merged(&shared, &screen)
+}
+
+/// Turns remembered People names (ordered most-recently-seen first) into
+/// vocabulary entries for meeting transcription. Phrases match only when said
+/// in full, so multi-word names also emit their individual words: full names
+/// and first names come before surnames so everyone's commonly spoken name
+/// stays inside the engine's term cap.
+fn people_entries(names: &[String]) -> Vec<VocabularyEntry> {
+    let mut list = Vec::new();
+    let mut push = |term: String| {
+        if term.chars().count() < 2
+            || term.chars().count() > MAX_TERM_CHARS
+            || is_generic_person_name(&term)
+            || contains(&list, &term)
+        {
+            return;
+        }
+        list.push(VocabularyEntry {
+            term,
+            sounds_like: Vec::new(),
+        });
+    };
+
+    let cleaned: Vec<String> = names.iter().map(|name| clean(name)).collect();
+    // Pass 1: full name and first word of each person.
+    for full in &cleaned {
+        if full.is_empty() || is_generic_person_name(full) {
+            continue;
+        }
+        push(full.clone());
+        let mut parts = full.split_whitespace();
+        if let (Some(first), Some(_)) = (parts.next(), parts.next()) {
+            push(trim_name_token(first));
+        }
+    }
+    // Pass 2: remaining name tokens (middle / last names).
+    for full in &cleaned {
+        if full.is_empty() || is_generic_person_name(full) {
+            continue;
+        }
+        for part in full.split_whitespace().skip(1) {
+            push(trim_name_token(part));
+        }
+    }
+    list
+}
+
+fn trim_name_token(token: &str) -> String {
+    token
+        .trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '-' && ch != '\'')
+        .to_owned()
+}
+
+fn is_generic_person_name(term: &str) -> bool {
+    let lower = term.to_ascii_lowercase();
+    if matches!(lower.as_str(), "you" | "them" | "me" | "host" | "speaker") {
+        return true;
+    }
+    lower
+        .strip_prefix("speaker ")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 /// Labs › Words on screen's terms as entries with no "sounds like"
@@ -1117,6 +1204,132 @@ mod tests {
         );
         std::fs::write(&path, "{").unwrap();
         assert!(read_from(&path).is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn people_entries_emit_full_and_first_names_before_surnames() {
+        let names = vec![
+            "Maya Chen".to_string(),
+            "Devon Brooks".to_string(),
+            "Priya".to_string(),
+            "J. Morales".to_string(),
+            "Speaker 1".to_string(),
+            "You".to_string(),
+            "maya chen".to_string(),
+        ];
+        let terms: Vec<String> = people_entries(&names)
+            .into_iter()
+            .map(|item| item.term)
+            .collect();
+        assert_eq!(
+            terms,
+            [
+                "Maya Chen",
+                "Maya",
+                "Devon Brooks",
+                "Devon",
+                "Priya",
+                "J. Morales",
+                "Chen",
+                "Brooks",
+                "Morales",
+            ]
+        );
+    }
+
+    #[test]
+    fn for_meeting_appends_saved_people_after_explicit_vocabulary() {
+        let directory =
+            std::env::temp_dir().join(format!("hex-vocabulary-people-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let people_path = directory.join("people.json");
+        std::fs::write(
+            &people_path,
+            serde_json::json!({
+                "version": 1,
+                "people": [
+                    {
+                        "id": "p1",
+                        "name": "Devon Brooks",
+                        "color_index": 0,
+                        "embedder_sha256": "abc",
+                        "embedding": [1.0],
+                        "total_sec": 30.0,
+                        "meetings_count": 2,
+                        "last_seen_ms": 100
+                    },
+                    {
+                        "id": "p2",
+                        "name": "Maya Chen",
+                        "color_index": 1,
+                        "embedder_sha256": "abc",
+                        "embedding": [1.0],
+                        "total_sec": 40.0,
+                        "meetings_count": 3,
+                        "last_seen_ms": 200
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        struct ResetPeople;
+        impl Drop for ResetPeople {
+            fn drop(&mut self) {
+                crate::meeting::speakers::use_people_file_in_tests(None);
+            }
+        }
+        crate::meeting::speakers::use_people_file_in_tests(Some(people_path));
+        let _reset = ResetPeople;
+
+        apply(
+            &[entry("Northwind", &[]), entry("maya", &["my ah"])],
+            VocabularyBoost::Normal,
+        );
+
+        // Outside a meeting, saved People names are not injected.
+        assert_eq!(
+            transcription_entries(),
+            [entry("Northwind", &[]), entry("maya", &["my ah"])]
+        );
+
+        // Dictation does not inject saved People names either.
+        let dictation_terms: Vec<String> = for_dictation(transcription_entries)
+            .into_iter()
+            .map(|item| item.term)
+            .collect();
+        assert!(!dictation_terms.iter().any(|t| t == "Devon Brooks"));
+
+        // Inside for_meeting, explicit vocabulary stays first (preserving sounds_like)
+        // and saved People follow in most-recently-seen order.
+        let meeting = for_meeting(transcription_entries);
+        assert_eq!(
+            meeting,
+            [
+                entry("Northwind", &[]),
+                entry("maya", &["my ah"]),
+                entry("Maya Chen", &[]),
+                entry("Devon Brooks", &[]),
+                entry("Devon", &[]),
+                entry("Chen", &[]),
+                entry("Brooks", &[]),
+            ]
+        );
+        assert!(!MEETING.with(Cell::get));
+
+        // Explicit entries win the 64-term bias cap over saved People.
+        let explicit: Vec<VocabularyEntry> = (0..63)
+            .map(|index| entry(&format!("Term{index}"), &[]))
+            .collect();
+        apply(&explicit, VocabularyBoost::Normal);
+        let (biased_terms, _) = for_meeting(transcription_bias).unwrap();
+        assert_eq!(biased_terms.len(), MAX_BIASED_TERMS);
+        assert_eq!(biased_terms[0], "Term0");
+        assert_eq!(biased_terms[62], "Term62");
+        assert_eq!(biased_terms[63], "Maya Chen");
+
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

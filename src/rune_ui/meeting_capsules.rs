@@ -275,7 +275,8 @@ impl PillModel {
             | ControllerEvent::ImportFailed { .. }
             | ControllerEvent::TranscriptEditFailed { .. }
             | ControllerEvent::NotesProgress(_)
-            | ControllerEvent::NotesFinished(_) => {}
+            | ControllerEvent::NotesFinished(_)
+            | ControllerEvent::SpeakersFinished(_) => {}
         }
     }
 
@@ -981,7 +982,8 @@ impl MeetingCapsules {
             // Nothing to show: the meeting it would have offered was trashed
             // as it finished. `advance_handoff` already dismissed the pill.
             ControllerEvent::Discarded(_) => {}
-            ControllerEvent::NotesFinished(manifest) => {
+            ControllerEvent::NotesFinished(manifest)
+            | ControllerEvent::SpeakersFinished(manifest) => {
                 let manifest = manifest.clone();
                 let panel = self.handle_for(&manifest.id);
                 panel.update(move |capsule, _| capsule.refresh_ready(manifest));
@@ -1971,6 +1973,7 @@ mod tests {
 
     fn call() -> Vec<TranscriptEntry> {
         let entry = |source, start_ms, text: &str| TranscriptEntry {
+            voice: None,
             source,
             start_ms,
             end_ms: start_ms + 2_000,

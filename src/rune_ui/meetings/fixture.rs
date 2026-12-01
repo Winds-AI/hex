@@ -9,6 +9,7 @@ impl MeetingsPane {
     pub(in crate::rune_ui) fn fixture() -> Self {
         let turn = |mine, seconds: u64, text: &str| Turn {
             mine,
+            voice: None,
             start_ms: seconds * 1_000,
             text: text.into(),
             pause_before_ms: None,
@@ -21,6 +22,7 @@ impl MeetingsPane {
                 start_ms: seconds * 1_000,
                 end_ms: seconds * 1_000 + 1_000,
             }],
+            texts: vec![text.into()],
         };
         let mut conversation = vec![
             turn(
@@ -82,6 +84,11 @@ impl MeetingsPane {
                 microphone_warning: None,
                 transcript: Transcript::Loaded(Vec::new()),
                 chapters: Vec::new(),
+                voices: crate::meeting::Voices::none(false),
+                speakers_running: false,
+                speakers_progress: None,
+                summary_stale: None,
+                audio_kept: true,
                 imported: false,
                 kept_for: Some("7 days"),
             };
@@ -184,7 +191,7 @@ impl MeetingsPane {
         if let Some(notes) = pane.meetings.iter_mut().find(|m| m.id == "preview-notes") {
             notes.title = "Arcade launch plan: One login, Gravity well, Build screen".into();
             let turns = notes.turns().to_vec();
-            let imported = notes.imported;
+            let voices = notes.voices.clone();
             notes.chapters = chapters
                 .iter()
                 .enumerate()
@@ -204,7 +211,7 @@ impl MeetingsPane {
                         start_ms,
                         markdown: format!(
                             "## {title}\n\n{summary}\n\n{}",
-                            transcript_markdown(&inside, imported)
+                            transcript_markdown(&voices, &inside)
                         )
                         .trim_end()
                         .into(),

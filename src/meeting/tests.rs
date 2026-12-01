@@ -34,6 +34,7 @@ fn rejects_non_numeric_media_times() {
 #[test]
 fn transcript_entries_coalesce_into_source_turns_without_hiding_long_pauses() {
     let entry = |source, start_ms, end_ms, text: &str| TranscriptEntry {
+        voice: None,
         source,
         start_ms,
         end_ms,
@@ -61,6 +62,7 @@ fn final_transcript_replaces_the_rolling_transcript_atomically() {
     ));
     fs::create_dir_all(&directory).unwrap();
     let rolling = TranscriptEntry {
+        voice: None,
         source: MeetingSource::Microphone,
         start_ms: 0,
         end_ms: 500,
@@ -80,6 +82,7 @@ fn final_transcript_replaces_the_rolling_transcript_atomically() {
     );
 
     let final_entry = TranscriptEntry {
+        voice: None,
         source: MeetingSource::Microphone,
         start_ms: 0,
         end_ms: 500,
@@ -115,6 +118,7 @@ fn reading_a_transcript_ignores_an_in_flight_trailing_write() {
         now_ms()
     ));
     let complete = TranscriptEntry {
+        voice: None,
         source: MeetingSource::System,
         start_ms: 0,
         end_ms: 500,
@@ -172,6 +176,7 @@ fn capture_failures_are_persisted_instead_of_looking_interrupted() {
         title_source: None,
         chapters: Vec::new(),
         chapters_refined: false,
+        chapters_speakers_revision: None,
         retention_applies: false,
         export_sha256: None,
         notes_export_path: None,
@@ -223,6 +228,7 @@ fn mid_meeting_capture_loss_proceeds_to_transcription_when_audio_was_recorded() 
         title_source: None,
         chapters: Vec::new(),
         chapters_refined: false,
+        chapters_speakers_revision: None,
         retention_applies: false,
         export_sha256: None,
         notes_export_path: None,
@@ -619,6 +625,7 @@ fn a_meeting_with_speech_or_a_failure_is_never_discarded() {
     write_final_transcript(
         &directory,
         &[TranscriptEntry {
+            voice: None,
             source: MeetingSource::Microphone,
             start_ms: 1_000,
             end_ms: 2_000,
@@ -1083,6 +1090,7 @@ fn retention_manifest(
         title_source: None,
         chapters: Vec::new(),
         chapters_refined: false,
+        chapters_speakers_revision: None,
         retention_applies: false,
         export_sha256: None,
         notes_export_path: None,
@@ -1324,7 +1332,7 @@ fn writer_fills_a_capture_gap_with_silence_and_records_it() {
         sender.send(packet_at(source, arrival_ms, 1_600)).unwrap();
     }
     drop(sender);
-    let stats = write_tracks(&directory, receiver, None).unwrap();
+    let stats = write_tracks(&directory, receiver, None, None).unwrap();
     assert_eq!(stats.microphone.samples, 4_800);
     assert!(stats.microphone.gaps.is_empty());
     assert_eq!(stats.system.gaps.len(), 1);

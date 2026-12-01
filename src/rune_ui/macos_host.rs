@@ -638,6 +638,31 @@ impl MacHost {
             MeetingRequest::Rename { id, title } => crate::meeting::rename(&id, &title)
                 .map(|_| ())
                 .map_err(|error| format!("{error:#}")),
+            MeetingRequest::Speakers { id, fix } => crate::meeting::speakers::correct(&id, fix)
+                .map(|_| ())
+                .map_err(|error| format!("{error:#}")),
+            MeetingRequest::ConfirmPerson { id, speaker } => {
+                crate::meeting::speakers::confirm_in_meeting(&id, speaker)
+                    .map_err(|error| format!("{error:#}"))
+            }
+            MeetingRequest::RejectPerson { id, speaker } => {
+                crate::meeting::speakers::reject_in_meeting(&id, speaker)
+                    .map_err(|error| format!("{error:#}"))
+            }
+            MeetingRequest::RenamePerson { id, name } => {
+                crate::meeting::speakers::rename_person(&id, &name)
+                    .map_err(|error| format!("{error:#}"))
+            }
+            MeetingRequest::ForgetPerson(id) => {
+                crate::meeting::speakers::forget_person(&id).map_err(|error| format!("{error:#}"))
+            }
+            MeetingRequest::TellSpeakersApart(id) => self
+                .runtime()?
+                .meeting(crate::meeting::MeetingRequest::TellSpeakersApart(id)),
+            MeetingRequest::StopSpeakers(id) => {
+                crate::meeting::speakers::cancel(&id);
+                Ok(())
+            }
             MeetingRequest::Trash(id) => {
                 crate::meeting::trash(&id).map_err(|error| format!("{error:#}"))
             }

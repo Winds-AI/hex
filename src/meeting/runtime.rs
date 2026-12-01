@@ -231,7 +231,8 @@ fn follow(event: &ControllerEvent, window: &rune::AppHandle<Ui>) {
         | ControllerEvent::ReminderWithdrawn { .. }
         | ControllerEvent::CallEndedWithdrawn
         | ControllerEvent::NotesProgress(_)
-        | ControllerEvent::NotesFinished(_) => {}
+        | ControllerEvent::NotesFinished(_)
+        | ControllerEvent::SpeakersFinished(_) => {}
     }
 }
 
@@ -280,7 +281,8 @@ fn mirror(state: &mut MeetingMenuState, event: &ControllerEvent) {
         | ControllerEvent::ImportFailed { .. }
         | ControllerEvent::TranscriptEditFailed { .. }
         | ControllerEvent::NotesProgress(_)
-        | ControllerEvent::NotesFinished(_) => {}
+        | ControllerEvent::NotesFinished(_)
+        | ControllerEvent::SpeakersFinished(_) => {}
     }
 }
 

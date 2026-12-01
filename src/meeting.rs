@@ -56,6 +56,7 @@ mod edit;
 mod export_name;
 mod finish;
 pub(crate) mod finished_events;
+mod freshness;
 pub(crate) mod generator;
 #[cfg(target_os = "macos")]
 pub(crate) mod import;
@@ -72,6 +73,7 @@ mod retention;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) mod runtime;
 pub(crate) mod seen_calls;
+pub(crate) mod speakers;
 pub(crate) mod sweep;
 mod transcript;
 mod turn;
@@ -90,9 +92,10 @@ pub use delete::{DeleteError, TrashedMeeting, delete, trash};
 pub use delta::*;
 pub(crate) use finish::keep_or_discard;
 pub use markdown::{
-    live_transcript_markdown, render_turns_markdown, speaker_label, transcript_markdown,
-    transcript_markdown_with,
+    live_transcript_markdown, markdown_label, render_turns_markdown, speaker_label,
+    transcript_markdown,
 };
+use markdown::{markdown_line, publish_transcript_files};
 pub use notes::{MeetingNotes, display_title, notes_in_progress, notes_wanted, spawn_summary};
 #[cfg(all(debug_assertions, target_os = "macos"))]
 pub use notes::{summarize, summarize_file};
@@ -100,6 +103,7 @@ pub use recording::recording;
 #[cfg(test)]
 pub use retention::audio_expired;
 pub use retention::{expire, expire_audio, list, retention_for};
+pub use speakers::{Label, Voice, Voices, speakers_in_progress, speakers_progress};
 pub use transcript::TranscriptReader;
 pub use turn::coalesce_transcript;
 pub use warning::TrackWarning;
@@ -182,6 +186,8 @@ pub enum MeetingRequest {
     Stop,
     /// Regenerate Apple Intelligence notes for a completed meeting.
     Summarize(String),
+    /// Tell an older meeting's speakers apart (Labs › Speakers in meetings).
+    TellSpeakersApart(String),
     /// Import a local audio file as a meeting (macOS; Labs › Import audio).
     Import(PathBuf),
     /// Delete selected lines from a saved meeting's transcript
@@ -242,6 +248,11 @@ pub struct MeetingManifest {
     /// The chapter boundaries were corrected over the whole transcript.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chapters_refined: bool,
+    /// The speakers revision the refined chapters were written from (Labs ›
+    /// Speakers in meetings), so they are marked out of date after a change
+    /// of who said what even when no notes were written with them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapters_speakers_revision: Option<u64>,
     /// Recorded since retention began: until the user chooses one, it is
     /// kept 7 days by default. Older meetings stay until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -371,6 +382,10 @@ pub struct TranscriptEntry {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+    /// Who said it, once a reader attributed it (`speakers::attribute`).
+    /// Never stored: speakers live in `speakers.json`, not the transcript.
+    #[serde(skip)]
+    pub voice: Option<speakers::Voice>,
 }
 
 /// Identifies one published transcript line by its speaker and exact span,
@@ -545,6 +560,7 @@ pub fn record(
         title_source: None,
         chapters: Vec::new(),
         chapters_refined: false,
+        chapters_speakers_revision: None,
         retention_applies: true,
         export_sha256: None,
         notes_export_path: None,
@@ -566,8 +582,9 @@ pub fn record(
         let mut rolling =
             transcript::Rolling::start(meeting_dir.clone(), transcription_selection.clone());
         let rolling_feed = rolling.feed();
+        let live = speakers::live_feed(&meeting_dir); // Labs › Speakers in meetings
         let writer_dir = meeting_dir.clone();
-        let writer = thread::spawn(move || write_tracks(&writer_dir, receiver, rolling_feed));
+        let writer = thread::spawn(move || write_tracks(&writer_dir, receiver, rolling_feed, live));
         let cleanup_failed_setup =
             |sender: SyncSender<AudioPacket>, writer: thread::JoinHandle<Result<CaptureStats>>| {
                 drop(sender);
@@ -874,6 +891,7 @@ fn write_tracks(
     directory: &Path,
     receiver: Receiver<AudioPacket>,
     mut rolling: Option<transcript::RollingFeed>,
+    mut live: Option<speakers::LiveFeed>,
 ) -> Result<CaptureStats> {
     let mut system = None;
     let mut microphone = None;
@@ -938,13 +956,11 @@ fn write_tracks(
         for &sample in &packet.samples {
             writer.write_sample(sample)?;
         }
-        if let Some(rolling) = &mut rolling {
-            rolling.offer(&packet);
-        }
+        rolling.iter_mut().for_each(|feed| feed.offer(&packet));
+        live.iter_mut().for_each(|live| live.offer(&packet));
     }
-    if let Some(rolling) = &mut rolling {
-        rolling.flush();
-    }
+    rolling.iter_mut().for_each(transcript::RollingFeed::flush);
+    live.iter_mut().for_each(speakers::LiveFeed::flush);
     finalize_track(directory.join("system.wav"), system)?;
     finalize_track(directory.join("microphone.wav"), microphone)?;
     Ok(stats)
@@ -985,7 +1001,7 @@ fn transcribe(
     manifest.echo_suppressed_utterances = echo_suppressed;
     // Transcription takes a while; the headings use a rename made meanwhile.
     keep_rename(directory, manifest);
-    publish_transcript_files(directory, &display_title(manifest), &transcript)?;
+    publish_transcript_files(directory, manifest, &transcript)?;
 
     match transcript::export_markdown(
         &crate::app_settings::meeting_output_folder(),
@@ -1004,37 +1020,6 @@ fn transcribe(
         }
     }
     let _ = fs::remove_file(directory.join(FINAL_PENDING_FILE));
-    Ok(())
-}
-
-/// Replaces `transcript.ndjson` and `transcript.md` atomically: both
-/// temporary files are written and synced, then renamed over the published
-/// pair. Final publication and a transcript edit write the same files.
-pub(super) fn publish_transcript_files(
-    directory: &Path,
-    title: &str,
-    entries: &[TranscriptEntry],
-) -> Result<()> {
-    let ndjson_temporary = directory.join("transcript.ndjson.tmp");
-    let markdown_temporary = directory.join("transcript.md.tmp");
-    let mut ndjson = BufWriter::new(File::create(&ndjson_temporary)?);
-    let mut markdown = BufWriter::new(File::create(&markdown_temporary)?);
-    set_owner_only(&ndjson_temporary, false)?;
-    set_owner_only(&markdown_temporary, false)?;
-    writeln!(markdown, "# {title}\n")?;
-    for entry in entries {
-        serde_json::to_writer(&mut ndjson, entry)?;
-        ndjson.write_all(b"\n")?;
-        writeln!(markdown, "{}", markdown_line(entry))?;
-    }
-    ndjson.flush()?;
-    markdown.flush()?;
-    ndjson.get_ref().sync_all()?;
-    markdown.get_ref().sync_all()?;
-    sync_directory(directory)?;
-    fs::rename(&ndjson_temporary, directory.join("transcript.ndjson"))?;
-    fs::rename(&markdown_temporary, directory.join("transcript.md"))?;
-    sync_directory(directory)?;
     Ok(())
 }
 
@@ -1283,7 +1268,9 @@ fn rename_meeting_with(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let _manifest = hold_manifest();
     let mut manifest = read_manifest(directory)?;
+    speakers::recognize_export(directory, &mut manifest);
     let previous = display_title(&manifest);
     manifest.title = title;
     set_title_source(&mut manifest, TitleSource::User);
@@ -1308,7 +1295,8 @@ fn rename_meeting_with(
         export_name::rename_to_title(&mut manifest, &next, descriptive_filenames);
     }
     if title_changed && !notes_in_progress(&manifest.id) {
-        notes_file::refresh(&mut manifest);
+        let warning = speakers::notes_warning(directory, &manifest);
+        notes_file::refresh(&mut manifest, warning);
     }
     write_manifest(directory, &manifest)?;
     match markdown_error {
@@ -1373,6 +1361,16 @@ pub fn show(id: &str) -> Result<String> {
     let path = directory.join("transcript.md");
     recover_final_publication(&directory)?;
     if final_transcript_exists(&directory) {
+        // With speakers told apart, the debug view reads them like every
+        // other reader; `transcript.md` stays the source transcript.
+        if directory.join(speakers::FILE).is_file() {
+            let manifest = read_manifest(&directory)?;
+            let mut entries = read_ndjson(&directory.join("transcript.ndjson"))?;
+            let voices = speakers::attribute(&directory, manifest.imported, &mut entries);
+            return Ok(markdown::render_named_document(
+                &manifest, &entries, &voices,
+            ));
+        }
         return fs::read_to_string(&path)
             .wrap_err_with(|| format!("could not read {}", path.display()));
     }
@@ -1383,15 +1381,6 @@ pub fn show(id: &str) -> Result<String> {
         markdown.push('\n');
     }
     Ok(markdown)
-}
-
-fn markdown_line(entry: &TranscriptEntry) -> String {
-    format!(
-        "**{} {}**  {}",
-        format_duration(entry.start_ms),
-        entry.source.label(),
-        entry.text
-    )
 }
 
 /// Callers recover the final publication first; `show` does so before its
@@ -1449,8 +1438,27 @@ fn read_manifest(directory: &Path) -> Result<MeetingManifest> {
     serde_json::from_slice(&data).wrap_err("could not decode meeting manifest")
 }
 
+/// The one lock for changing a manifest by reading it, changing it, and
+/// writing it back where another writer may do the same meanwhile: a
+/// rename, the speakers' export rewrite, and audio expiry hold it, so none
+/// writes back a manifest the other changed in between.
+static MANIFEST_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn hold_manifest() -> std::sync::MutexGuard<'static, ()> {
+    MANIFEST_WRITER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
 fn write_manifest(directory: &Path, manifest: &MeetingManifest) -> Result<()> {
-    let temporary = directory.join("manifest.json.tmp");
+    // A temporary file of its own per write, so two writers never write
+    // into one another's file before the rename.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temporary = directory.join(format!(
+        "manifest.json.{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let final_path = directory.join("manifest.json");
     let mut file = BufWriter::new(File::create(&temporary)?);
     set_owner_only(&temporary, false)?;

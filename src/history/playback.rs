@@ -59,6 +59,36 @@ impl Playback {
         }
     }
 
+    /// Starts the given stretches of a WAV file (start and end in
+    /// milliseconds into it), one after another with a short pause between,
+    /// replacing whatever played before: a voice's sample from a meeting's
+    /// saved track. Only those stretches are read.
+    pub fn start_ranges(
+        id: u64,
+        path: &Path,
+        ranges: Vec<(u64, u64)>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
+        let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+        let path = path.to_path_buf();
+        let (sender, receiver) = channel();
+        let started = thread::Builder::new()
+            .name("hex-sample-playback".into())
+            .spawn(move || {
+                let result = File::open(&path)
+                    .map_err(|_| "The recording is gone.")
+                    .and_then(|file| decode_ranges(file, &ranges))
+                    .and_then(|clip| play_clip(clip, &path, generation));
+                let _ = sender.send(result);
+                wake();
+            });
+        Self {
+            id,
+            worker: started.is_ok().then_some(receiver),
+            error: started.err().map(|_| "Playback stopped."),
+        }
+    }
+
     /// A playback that never started, with its reason. It still takes the
     /// output from whatever played before, which goes quiet at its next
     /// check.
@@ -157,11 +187,72 @@ fn decode(file: File) -> Result<Clip, &'static str> {
     })
 }
 
+/// The pause between two stretches of a sample.
+const GAP_MS: u64 = 250;
+
+/// Reads only `ranges` (milliseconds) of a WAV file, 16-bit or float, as
+/// one clip with [`GAP_MS`] of silence between them.
+fn decode_ranges(file: File, ranges: &[(u64, u64)]) -> Result<Clip, &'static str> {
+    const UNREADABLE: &str = "The recording could not be read.";
+    let mut reader = WavReader::new(BufReader::new(file)).map_err(|_| UNREADABLE)?;
+    let spec = reader.spec();
+    let rate = u64::from(spec.sample_rate);
+    let frames = u64::from(reader.duration());
+    let channels = usize::from(spec.channels.max(1));
+    let mut samples = Vec::new();
+    for (index, (start, end)) in ranges.iter().enumerate() {
+        let from = (start * rate / 1_000).min(frames);
+        let to = (end * rate / 1_000).min(frames);
+        if to <= from {
+            continue;
+        }
+        if index > 0 && !samples.is_empty() {
+            samples.extend(std::iter::repeat_n(
+                0.0,
+                (GAP_MS * rate / 1_000) as usize * channels,
+            ));
+        }
+        reader.seek(from as u32).map_err(|_| UNREADABLE)?;
+        let count = (to - from) as usize * channels;
+        match (spec.sample_format, spec.bits_per_sample) {
+            (hound::SampleFormat::Float, _) => {
+                for sample in reader.samples::<f32>().take(count) {
+                    samples.push(sample.map_err(|_| UNREADABLE)?);
+                }
+            }
+            (hound::SampleFormat::Int, 16) => {
+                for sample in reader.samples::<i16>().take(count) {
+                    samples.push(f32::from(sample.map_err(|_| UNREADABLE)?) / f32::from(i16::MAX));
+                }
+            }
+            (hound::SampleFormat::Int, bits) => {
+                let scale = (1_i64 << (bits.clamp(1, 32) - 1)) as f32;
+                for sample in reader.samples::<i32>().take(count) {
+                    samples.push(sample.map_err(|_| UNREADABLE)? as f32 / scale);
+                }
+            }
+        }
+    }
+    if samples.is_empty() {
+        return Err(UNREADABLE);
+    }
+    Ok(Clip {
+        samples,
+        channels: NonZeroU16::new(spec.channels).ok_or(UNREADABLE)?,
+        sample_rate: NonZeroU32::new(spec.sample_rate).ok_or(UNREADABLE)?,
+    })
+}
+
 /// Plays one recording to its end, or returns as soon as `generation` is
 /// replaced. Blocks; only the worker calls it.
 fn play(path: &Path, generation: u64) -> Result<(), &'static str> {
     let file = File::open(path).map_err(|_| "The recording is gone.")?;
     let clip = decode(file)?;
+    play_clip(clip, path, generation)
+}
+
+/// Plays `clip` to its end, or returns as soon as `generation` is replaced.
+fn play_clip(clip: Clip, path: &Path, generation: u64) -> Result<(), &'static str> {
     if GENERATION.load(Ordering::Acquire) != generation {
         return Ok(());
     }
@@ -214,6 +305,46 @@ fn play(path: &Path, generation: u64) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use crate::history::recordings::{self, Recording};
+
+    #[test]
+    fn a_sample_reads_only_its_stretches_of_a_float_track() {
+        let directory = std::env::temp_dir().join(format!(
+            "hex-sample-{}-{}",
+            std::process::id(),
+            crate::history::now_ms()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("system.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 1_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        // One second of 0.1, one of 0.5, one of 0.9.
+        for value in [0.1_f32, 0.5, 0.9] {
+            for _ in 0..1_000 {
+                writer.write_sample(value).unwrap();
+            }
+        }
+        writer.finalize().unwrap();
+        let clip = decode_ranges(
+            File::open(&path).unwrap(),
+            &[(1_200, 1_400), (2_000, 2_100), (5_000, 6_000)],
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
+        // 200 ms of the second second, a 250 ms gap, 100 ms of the third;
+        // past the end is nothing.
+        assert_eq!(clip.samples.len(), 200 + 250 + 100);
+        assert!(clip.samples[..200].iter().all(|s| (s - 0.5).abs() < 1e-6));
+        assert!(clip.samples[200..450].iter().all(|s| *s == 0.0));
+        assert!(clip.samples[450..].iter().all(|s| (s - 0.9).abs() < 1e-6));
+    }
 
     #[test]
     fn a_kept_recording_decodes_into_its_own_clip() {

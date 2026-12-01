@@ -305,22 +305,16 @@ impl TrackTranscript {
                     let text = segment.text.trim().to_string();
                     let start = (segment.start_ms.max(0) as u64).min(duration_ms);
                     let end = (segment.end_ms.max(0) as u64).min(duration_ms);
-                    (!text.is_empty() && end > start).then(|| TranscriptEntry {
-                        source: self.source,
-                        start_ms: chunk_ms + start,
-                        end_ms: chunk_ms + end,
-                        text,
+                    (!text.is_empty() && end > start).then(|| {
+                        TranscriptEntry::new(self.source, chunk_ms + start, chunk_ms + end, text)
                     })
                 })
                 .collect()
         } else {
             let text = text.trim();
             (!text.is_empty())
-                .then(|| TranscriptEntry {
-                    source: self.source,
-                    start_ms: chunk_ms,
-                    end_ms: chunk_ms + duration_ms,
-                    text: text.into(),
+                .then(|| {
+                    TranscriptEntry::new(self.source, chunk_ms, chunk_ms + duration_ms, text.into())
                 })
                 .into_iter()
                 .collect()
@@ -429,6 +423,7 @@ impl TrackTranscript {
         for group in groups.into_iter().take(published) {
             let group = words.drain(..group.len()).collect::<Vec<_>>();
             self.entries.push(TranscriptEntry {
+                voice: None,
                 source: self.source,
                 start_ms: group[0].start_ms as u64,
                 end_ms: group
@@ -799,8 +794,7 @@ impl ChunkModel {
                 return Ok(Chunked::Unavailable(error));
             }
         };
-        model
-            .transcribe_segments(samples.to_vec())
+        crate::dictation::vocabulary::for_meeting(|| model.transcribe_segments(samples.to_vec()))
             .map(Chunked::Done)
     }
 
@@ -823,7 +817,9 @@ impl ChunkModel {
             match engine_model(model) {
                 Some(transcriber) => Shared::Ran(
                     crate::transcription::background_priority::at_background_priority(|| {
-                        transcriber.transcribe_segments(samples)
+                        crate::dictation::vocabulary::for_meeting(|| {
+                            transcriber.transcribe_segments(samples)
+                        })
                     }),
                 ),
                 None => Shared::NoModel,
@@ -1727,7 +1723,10 @@ pub(super) fn echo_report(
         if let Some(selection) = &selection {
             for chunk in chunks {
                 let transcript = transcribe_speech(&chunk.samples, || {
-                    load_model(&mut model, selection)?.transcribe_segments(chunk.samples.clone())
+                    let model = load_model(&mut model, selection)?;
+                    crate::dictation::vocabulary::for_meeting(|| {
+                        model.transcribe_segments(chunk.samples.clone())
+                    })
                 })?;
                 old_track.accept(
                     &chunk,
@@ -1960,7 +1959,9 @@ pub(super) fn replay_transcribe(
             tail: chunk.tail,
             len: chunk.samples.len(),
             transcript: transcribe_speech(&chunk.samples, || {
-                model.transcribe_segments(chunk.samples.clone())
+                crate::dictation::vocabulary::for_meeting(|| {
+                    model.transcribe_segments(chunk.samples.clone())
+                })
             })
             .unwrap(),
         })
@@ -2030,6 +2031,7 @@ mod tests {
 
     fn entry(source: MeetingSource, start_ms: u64, end_ms: u64, text: &str) -> TranscriptEntry {
         TranscriptEntry {
+            voice: None,
             source,
             start_ms,
             end_ms,

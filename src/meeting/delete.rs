@@ -158,6 +158,10 @@ pub(super) fn delete_meeting(
     if directory.join(FINAL_PENDING_FILE).exists() {
         return Err(DeleteRefusal::FinalPending.into());
     }
+    // A speakers run for it stops rather than holding the delete up, and the
+    // speakers writer is held while the folder moves, so a result that was
+    // being saved lands before the move or finds the folder gone.
+    super::speakers::cancel(&manifest.id);
     let markdown = exported_markdown(&manifest);
     if let Some(path) = &markdown {
         move_to_trash(path).map_err(DeleteError::Failed)?;
@@ -165,7 +169,9 @@ pub(super) fn delete_meeting(
     if let Some(path) = notes_file::tracked(&manifest) {
         move_to_trash(&path).map_err(DeleteError::Failed)?;
     }
+    let speakers = super::speakers::hold_writer();
     move_to_trash(directory).map_err(DeleteError::Failed)?;
+    drop(speakers);
     Ok(TrashedMeeting {
         id: manifest.id.clone(),
         title: display_title(&manifest),

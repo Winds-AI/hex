@@ -852,6 +852,15 @@ fn meetings(command: crate::control::transcript_cli::MeetingsCommand) -> u8 {
         MeetingsCommand::Delete { id, output } => {
             send(ControlCommand::MeetingDelete { id }, output)
         }
+        MeetingsCommand::Speakers {
+            id,
+            action: Some(action),
+            output,
+        } => match crate::control::speakers_cli::fix_of(&action) {
+            Ok(Some(fix)) => send(ControlCommand::MeetingSpeakers { id, fix }, output),
+            Ok(None) => send(ControlCommand::MeetingSpeakersAnalyze { id }, output),
+            Err(error) => fail(&format!("{error:#}")),
+        },
         command => report(crate::control::transcript_cli::meetings(&command)),
     }
 }

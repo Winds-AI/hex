@@ -2,8 +2,9 @@
 //! search, a detail with notes, the live or final transcript as turns,
 //! Copy transcript, Rename, an overflow menu (copy summary, reveal,
 //! summarize, delete), and the two-step trash confirmation. Recording is
-//! started and stopped from the header, whose `Recordings | Settings` switch
-//! also shows the feature's settings (Call recording, Calendar, Detected
+//! started and stopped from the header, whose `Recordings | People |
+//! Settings` switch also shows the people Hex remembers (Labs › Speakers in
+//! meetings) and the feature's settings (Call recording, Calendar, Detected
 //! calls). With Meetings off, the pane is the opt-in card alone.
 //!
 //! The meetings store and controller are macOS-only, so the pane reads
@@ -18,7 +19,8 @@ use rune_kit::{
 };
 
 use super::controls::{
-    ButtonKind, DESCRIPTION, Paint, button, card, page, pulsing_dot, segmented_tx,
+    ButtonKind, DESCRIPTION, METRICS, Paint, button, card, page, pulsing_dot, segmented_tx,
+    status_dot,
 };
 use super::list_detail::{self as ld, Item};
 use super::lists::{Tone, dismissible_error_panel, error_panel, tone_tag};
@@ -29,9 +31,14 @@ use crate::desktop::file_dialog::{Dialog, Filter, Pending, Target};
 use crate::desktop::i18n::{tr, tr_fill, tr_named};
 
 pub(in crate::rune_ui) mod audio_source;
+mod chips;
 mod detail;
 mod fixture;
+pub(in crate::rune_ui) mod people;
 mod selection;
+pub(in crate::rune_ui) mod speakers;
+#[cfg(test)]
+mod speakers_tests;
 
 use detail::*;
 
@@ -63,6 +70,9 @@ impl Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Turn {
     pub(super) mine: bool,
+    /// Who said it once the meeting was told apart (Labs › Speakers in
+    /// meetings); `None` reads You, Them, or Speaker as before.
+    pub(super) voice: Option<crate::meeting::Voice>,
     pub(super) start_ms: u64,
     pub(super) text: String,
     /// A silence of 30 s or more before this turn.
@@ -71,6 +81,9 @@ pub(super) struct Turn {
     /// entries within three seconds coalesce here, so deleting the turn
     /// deletes every line under it.
     pub(super) entries: Vec<crate::meeting::TranscriptEntryKey>,
+    /// Each covered line's own words, in `entries` order, so a line can be
+    /// chosen on its own inside a coalesced turn. Empty when unknown.
+    pub(super) texts: Vec<String>,
 }
 
 /// One topic of a meeting (Labs), from `start_ms` to
@@ -120,6 +133,17 @@ pub(super) struct Meeting {
     pub(super) microphone_warning: Option<crate::meeting::TrackWarning>,
     pub(super) transcript: Transcript,
     pub(super) chapters: Vec<Chapter>,
+    /// Who said what (Labs › Speakers in meetings), from the same
+    /// projection every other reader uses.
+    pub(super) voices: crate::meeting::Voices,
+    pub(super) speakers_running: bool,
+    /// How far a running speakers analysis is, in percent.
+    pub(super) speakers_progress: Option<u8>,
+    /// The summary was written before who said what last changed, or
+    /// before Hex recorded which speakers it saw (`Unknown`).
+    pub(super) summary_stale: Option<crate::meeting::query::NotesFreshness>,
+    /// Its audio is still kept, so its speakers can be told apart again.
+    pub(super) audio_kept: bool,
     /// Imported from an audio file (Labs › Import audio): its one track is
     /// labelled Speaker.
     pub(super) imported: bool,
@@ -129,7 +153,7 @@ pub(super) struct Meeting {
 }
 
 impl Meeting {
-    fn turns(&self) -> &[Turn] {
+    pub(super) fn turns(&self) -> &[Turn] {
         match &self.transcript {
             Transcript::Loaded(turns) => turns,
             Transcript::Unavailable(_) => &[],
@@ -156,6 +180,8 @@ impl Meeting {
 pub(super) enum View {
     #[default]
     Recordings,
+    /// Everyone Hex remembers across meetings (Labs › Speakers in meetings).
+    People,
     Settings,
 }
 
@@ -204,7 +230,33 @@ pub(super) struct MeetingsPane {
     pub(super) delete_armed: Option<String>,
     /// The selected transcript lines (Labs › Delete transcript lines).
     pub(super) selection: selection::Selection,
-    action_error: Option<String>,
+    /// The meeting and speaker whose name is being edited.
+    pub(super) renaming_speaker: Option<(String, u32)>,
+    /// Which question about who said what is shown (Labs › Speakers in
+    /// meetings): the meeting and its position. One at a time, however
+    /// many there are.
+    pub(super) review_at: Option<(String, usize)>,
+    pub(super) speaker_name: TextEdit,
+    /// Whether naming the speaker whose popover is open also remembers
+    /// their voice; on when naming a voice that had no name.
+    pub(super) remember_voice: bool,
+    /// What the selected meeting's transcript shows: its unclear lines or
+    /// one speaker's, by meeting.
+    pub(super) filter: Option<(String, chips::Filter)>,
+    /// Everyone Hex remembers across meetings, most recently heard first.
+    pub(super) people: Vec<crate::meeting::speakers::PersonProfile>,
+    /// The person whose name is being edited in the People view, and the
+    /// name.
+    pub(super) renaming_person: Option<String>,
+    pub(super) person_name: TextEdit,
+    /// The person Forget asks to confirm.
+    pub(super) forget_armed: Option<String>,
+    /// The last change to a person that failed.
+    pub(super) people_error: Option<String>,
+    /// A voice's sample playing (Labs › Speakers in meetings): the meeting,
+    /// which sample (`speakers::sample_key`), and the playback.
+    pub(super) sample: Option<(String, crate::history::playback::Playback)>,
+    pub(super) action_error: Option<String>,
     /// The last transcript edit that failed.
     pub(super) edit_error: Option<String>,
     /// What was last copied, for the button's "Copied".
@@ -232,23 +284,30 @@ pub(super) fn length(milliseconds: u64) -> String {
     }
 }
 
-/// Speaker turns as Markdown, delegating to the canonical meeting renderer.
-fn transcript_markdown(turns: &[Turn], imported: bool) -> String {
-    crate::meeting::render_turns_markdown(
-        turns.iter().map(|turn| {
-            let source = if turn.mine {
-                crate::meeting::MeetingSource::Microphone
-            } else {
-                crate::meeting::MeetingSource::System
-            };
-            (source, turn.start_ms, turn.text.as_str())
-        }),
-        imported,
-    )
+/// Speaker turns as Markdown, delegating to the canonical meeting renderer
+/// and labelled as the exported file labels them.
+fn transcript_markdown(voices: &crate::meeting::Voices, turns: &[Turn]) -> String {
+    crate::meeting::render_turns_markdown(turns.iter().map(|turn| {
+        (
+            crate::meeting::markdown_label(&voices.label(turn.source(), turn.voice)),
+            turn.start_ms,
+            turn.text.as_str(),
+        )
+    }))
+}
+
+impl Turn {
+    pub(super) fn source(&self) -> crate::meeting::MeetingSource {
+        if self.mine {
+            crate::meeting::MeetingSource::Microphone
+        } else {
+            crate::meeting::MeetingSource::System
+        }
+    }
 }
 
 impl MeetingsPane {
-    fn meeting(&self, id: &str) -> Option<&Meeting> {
+    pub(super) fn meeting(&self, id: &str) -> Option<&Meeting> {
         self.meetings.iter().find(|meeting| meeting.id == id)
     }
 
@@ -300,11 +359,24 @@ impl MeetingsPane {
     pub(super) fn select(&mut self, id: String) {
         if self.selected.as_deref() != Some(id.as_str()) {
             self.renaming = None;
+            self.renaming_speaker = None;
+            self.review_at = None;
+            self.filter = None;
             self.delete_armed = None;
             self.action_error = None;
             self.selection.stop();
         }
         self.selected = Some(id);
+    }
+}
+
+/// Adopts a fresh listing, and with it rereads everyone remembered (a
+/// correction may have taught someone) while Labs › Speakers in meetings is
+/// on.
+pub(super) fn adopt(ui: &mut Ui, listed: Result<Vec<Meeting>, String>) {
+    ui.meetings.adopt(listed);
+    if people_available(ui) {
+        people::refresh(ui);
     }
 }
 
@@ -401,7 +473,9 @@ pub(super) fn cancel_edit(ui: &mut Ui) -> bool {
     }
     let renaming = ui.meetings.renaming.take().is_some();
     let deleting = ui.meetings.delete_armed.take().is_some();
-    renaming || deleting
+    let person = ui.meetings.renaming_person.take().is_some();
+    let forgetting = ui.meetings.forget_armed.take().is_some();
+    renaming || deleting || person || forgetting
 }
 
 /// The opt-in card while Meetings is off; otherwise the header's view
@@ -419,6 +493,9 @@ pub(super) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
         return (Vec::new(), super::scroll_body(p.k, "scroll", content));
     }
     let action = recording_action(ui, p);
+    if ui.meetings.view == View::People && people_available(ui) {
+        return (vec![action], people::view(ui, p));
+    }
     if ui.meetings.view == View::Settings {
         let content =
             page("content").children(super::platform_settings::meetings_settings(ui, p, layer));
@@ -430,28 +507,55 @@ pub(super) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
     recordings(ui, p, layer, action)
 }
 
-/// The header's `Recordings | Settings` switch, beside the title so it stays
-/// put whichever view shows; none while the opt-in card does.
+/// Labs › Speakers in meetings is on, so the header offers People.
+fn people_available(ui: &Ui) -> bool {
+    crate::labs::Feature::MeetingSpeakers.on(&ui.settings)
+}
+
+/// The header's `Recordings | People | Settings` switch, beside the title so
+/// it stays put whichever view shows; none while the opt-in card does.
+/// People shows while Labs › Speakers in meetings is on, with how many Hex
+/// remembers.
 pub(super) fn view_switch(ui: &Ui, p: Paint) -> Option<El> {
     if !available(ui) {
         return None;
     }
-    let views = [tr("Recordings"), tr("Settings")];
-    let selected = match ui.meetings.view {
-        View::Recordings => 0,
-        View::Settings => 1,
+    let people = people_available(ui);
+    let count = ui.meetings.people.len();
+    let people_label = if count > 0 {
+        format!("{} {count}", tr("People"))
+    } else {
+        tr("People").to_string()
     };
+    let views: Vec<(View, &str)> = if people {
+        vec![
+            (View::Recordings, tr("Recordings")),
+            (View::People, people_label.as_str()),
+            (View::Settings, tr("Settings")),
+        ]
+    } else {
+        vec![
+            (View::Recordings, tr("Recordings")),
+            (View::Settings, tr("Settings")),
+        ]
+    };
+    let shown = match ui.meetings.view {
+        View::People if !people => View::Recordings,
+        view => view,
+    };
+    let selected = views
+        .iter()
+        .position(|(view, _)| *view == shown)
+        .unwrap_or(0);
+    let labels: Vec<&str> = views.iter().map(|(_, label)| *label).collect();
+    let order: Vec<View> = views.iter().map(|(view, _)| *view).collect();
     Some(segmented_tx(
         p,
         "meetings-view",
-        &views,
+        &labels,
         selected,
-        |ui: &mut Ui, index: usize, tx: &mut Tx| {
-            let view = if index == 0 {
-                View::Recordings
-            } else {
-                View::Settings
-            };
+        move |ui: &mut Ui, index: usize, tx: &mut Tx| {
+            let view = order.get(index).copied().unwrap_or_default();
             if ui.meetings.view != view {
                 tx.settle();
                 ui.flush_drafts();
@@ -459,6 +563,11 @@ pub(super) fn view_switch(ui: &Ui, p: Paint) -> Option<El> {
                 ui.meetings.view = view;
                 ui.meetings.renaming = None;
                 ui.meetings.delete_armed = None;
+                ui.meetings.renaming_person = None;
+                ui.meetings.forget_armed = None;
+                if view == View::People {
+                    people::refresh(ui);
+                }
             }
         },
     ))
@@ -698,7 +807,7 @@ fn copy_action(p: Paint, pane: &MeetingsPane, meeting: &Meeting, what: &'static 
     let id = meeting.id.clone();
     let press = move |ui: &mut Ui, tx: &mut Tx| {
         if let Some(meeting) = ui.meetings.meeting(&id) {
-            let markdown = transcript_markdown(meeting.turns(), meeting.imported);
+            let markdown = transcript_markdown(&meeting.voices, meeting.turns());
             copy(ui, tx, id.clone(), what, markdown);
         }
     };
@@ -1034,7 +1143,7 @@ fn copy_buttons(p: Paint, pane: &MeetingsPane, meeting: &Meeting) -> [El; 2] {
                         recording,
                     )
                 } else {
-                    transcript_markdown(meeting.turns(), meeting.imported)
+                    transcript_markdown(&meeting.voices, meeting.turns())
                 };
                 copy(ui, tx, id.clone(), what, text);
             })
@@ -1057,12 +1166,14 @@ fn copy_buttons(p: Paint, pane: &MeetingsPane, meeting: &Meeting) -> [El; 2] {
     ]
 }
 
-/// Whether the pane offers selection for this meeting: the lab is on, and
-/// the meeting is a finished transcript with turns and no summary running.
+/// Whether the pane offers selection for this meeting: Delete transcript
+/// lines is on or its speakers can be corrected, and the meeting is a
+/// finished transcript with turns and no summary running.
 fn selectable(ui: &Ui, meeting: &Meeting) -> bool {
+    let edits = crate::labs::Feature::TranscriptEdits.on(&ui.settings)
+        && crate::labs::Feature::TranscriptEdits.managed().is_none();
     available(ui)
-        && crate::labs::Feature::TranscriptEdits.on(&ui.settings)
-        && crate::labs::Feature::TranscriptEdits.managed().is_none()
+        && (edits || speakers::correctable(ui, meeting))
         && meeting.status == Status::Complete
         && !meeting.notes_running
         && !meeting.turns().is_empty()
@@ -1107,15 +1218,19 @@ mod tests {
     fn an_imported_meeting_labels_its_one_track_speaker() {
         let turn = |mine| Turn {
             mine,
+            voice: None,
             start_ms: 1_000,
             text: "Hi.".into(),
             pause_before_ms: None,
             entries: Vec::new(),
+            texts: Vec::new(),
         };
-        assert!(transcript_markdown(&[turn(false)], true).contains("**Speaker** · 00:01"));
-        assert!(transcript_markdown(&[turn(true)], true).contains("**Speaker**"));
-        assert!(transcript_markdown(&[turn(true)], false).contains("**You**"));
-        assert!(transcript_markdown(&[turn(false)], false).contains("**Them**"));
+        let imported = crate::meeting::Voices::none(true);
+        let recorded = crate::meeting::Voices::none(false);
+        assert!(transcript_markdown(&imported, &[turn(false)]).contains("**Speaker** · 00:01"));
+        assert!(transcript_markdown(&imported, &[turn(true)]).contains("**Speaker**"));
+        assert!(transcript_markdown(&recorded, &[turn(true)]).contains("**You**"));
+        assert!(transcript_markdown(&recorded, &[turn(false)]).contains("**Them**"));
     }
 
     /// Linux and Windows carry meeting requests out in the window's own
