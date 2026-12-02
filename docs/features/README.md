@@ -653,6 +653,33 @@ checks the recommendation, the `ca` hint, that Whisper's picker offers it, and
 that Qwen3-ASR rejects it. It runs no inference, and Catalan accuracy has not
 been measured.
 
+Hinglish (`hi-Latn`, "Hinglish (Romanized)", listed after Hindi) is Hindi and
+English written in Latin letters, the way people type them. It is Hex's own code:
+the engine always gets Auto (no hint, so `hi-Latn` never reaches it), stays on
+the offline path (streaming is skipped so every transcript is cleaned), and sends
+no vocabulary prompt, whose English terms glue Hinglish words together. Models
+that detect the language and hear both `hi` and `en` offer it (Whisper,
+Qwen3-ASR, Nemotron 3.5, an import with a detecting header and those languages,
+or one declaring `hi-Latn`); Qwen3-ASR is recommended as for Hindi, and an
+imported Hinglish fine-tune writes Latin itself. After each whole-clip run, one
+word-local rewrite
+([transcription/hinglish.rs](../../src/transcription/hinglish.rs)) runs on the
+text, every segment, and every word, so dictation and meetings agree: Devanagari
+becomes typed Latin (a curated list of everyday words and English loanwords, then
+letter rules with schwa deletion), `।` becomes `.`, Devanagari digits become
+ASCII, the lowercase `nan` sentinel (standalone, punctuation-joined like
+`nan-nan`, or glued after punctuation like `ji.nan`) is removed, and minority
+non-Latin/non-Devanagari letters inside a word (or a lone stray CJK, Cyrillic,
+or Thai letter) are removed. Latin text is left byte for byte, and a segment
+that is mostly another script (Urdu heard for Hindi) is kept whole with a
+warning rather than lost. Segments left empty are removed and their words,
+`first_word`/`n_words`, `seg_index`, and the text stay consistent
+(`rewrite_segments`). `hinglish.rs` tests cover the words and 600-case seeded
+properties (Latin and Latin-1 unchanged, idempotent, no Devanagari or `nan` left,
+foreign segments kept, spans in step, segment/word text agreement, arbitrary
+Unicode no-panic); `gguf_session` tests cover validation, missing prompt, and
+non-streaming; formal Hinglish WER has not been measured.
+
 Checks start in [desktop/onboarding.rs](../../src/desktop/onboarding.rs),
 [transcription.rs](../../src/transcription.rs), and
 [transcription/models.rs](../../src/transcription/models.rs). Setup/picker previews

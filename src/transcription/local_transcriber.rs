@@ -10,7 +10,8 @@ use crate::app_settings::TranscriptionDevice;
 use crate::transcription::gguf_session::{OfflineGgufSession, output_truncated};
 use crate::transcription::gpu_health;
 use crate::transcription::models::{
-    TranscriptionModelId, TranscriptionSelection, download_with_progress, model_path, validate,
+    HINGLISH_LANGUAGE, TranscriptionModelId, TranscriptionSelection, download_with_progress,
+    model_path, validate,
 };
 use crate::transcription::{pad_gguf_samples, requires_closing_mark, trailing_silence_samples};
 
@@ -514,7 +515,7 @@ impl LocalTranscriber {
             variant,
             "loaded local transcription model"
         );
-        let session = OfflineGgufSession::new(model)?;
+        let session = OfflineGgufSession::new(model, selection.language == HINGLISH_LANGUAGE)?;
         let mut transcriber = Self {
             session,
             selection: selection.clone(),

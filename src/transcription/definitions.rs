@@ -150,10 +150,18 @@ impl ModelDefinition {
     }
 
     pub fn supports_language(&self, language: &str) -> bool {
-        if language == AUTO_LANGUAGE {
-            self.supports_language_detection
-        } else {
-            self.languages.contains(&"*") || self.languages.contains(&language)
+        match language {
+            AUTO_LANGUAGE => self.supports_language_detection,
+            // A model that explicitly declares `hi-Latn` is a Hinglish
+            // fine-tune (even without multi-language detection). Any other
+            // model must detect the language and hear both Hindi and English.
+            HINGLISH_LANGUAGE => {
+                self.languages.contains(&HINGLISH_LANGUAGE)
+                    || (self.supports_language_detection
+                        && (self.languages.contains(&"*")
+                            || (self.languages.contains(&"hi") && self.languages.contains(&"en"))))
+            }
+            _ => self.languages.contains(&"*") || self.languages.contains(&language),
         }
     }
 
@@ -170,7 +178,7 @@ impl ModelDefinition {
     }
 
     pub fn runtime_language_hint<'a>(&self, language: &'a str) -> Option<&'a str> {
-        (language != AUTO_LANGUAGE && self.accepts_language_hint)
+        (!matches!(language, AUTO_LANGUAGE | HINGLISH_LANGUAGE) && self.accepts_language_hint)
             .then(|| self.runtime_language(language))
     }
 
@@ -268,6 +276,11 @@ impl ModelDefinition {
 }
 
 pub const AUTO_LANGUAGE: &str = "auto";
+
+/// Hindi, written the way people type it: Latin letters. It is Hex's own
+/// code, never an engine's: the engine detects the language and Hex
+/// romanizes what it hears (`hinglish`).
+pub const HINGLISH_LANGUAGE: &str = "hi-Latn";
 
 /// The catalog's one shared Cow::Borrowed constructors, so its entries stay
 /// compile-time constants.

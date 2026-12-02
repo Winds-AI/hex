@@ -16,7 +16,8 @@ use sha2::{Digest, Sha256};
 use super::artifacts::{PARAKEET_V3_LANGUAGES, QWEN_LANGUAGES};
 pub use super::custom_models::CustomModelId;
 pub use super::definitions::{
-    AUTO_LANGUAGE, GgufArtifact, MODELS, ModelDefinition, ModelRef, ModelRuntime, VocabularyUse,
+    AUTO_LANGUAGE, GgufArtifact, HINGLISH_LANGUAGE, MODELS, ModelDefinition, ModelRef,
+    ModelRuntime, VocabularyUse,
 };
 pub use super::languages::{LANGUAGES, language_name, menu_order};
 pub(crate) use super::model_benchmarks::most_accurate_is_comparable;
@@ -345,6 +346,12 @@ pub(crate) fn choices_for_runtime(language: &str) -> Vec<ModelChoice> {
         "vi" => &[
             (Qwen3Asr06B, Recommended),
             (CohereTranscribe, MostAccurate),
+            (WhisperLargeV3Turbo, Vocabulary),
+        ],
+        // The same models as Hindi, romanized by Hex. An imported Hinglish
+        // fine-tune can also write Romanized Hinglish directly.
+        HINGLISH_LANGUAGE => &[
+            (Qwen3Asr06B, Recommended),
             (WhisperLargeV3Turbo, Vocabulary),
         ],
         language if PARAKEET_V3_LANGUAGES.contains(&language) => {

@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 use super::gguf_header::{self, GgufHeader, TensorTypes};
 use super::models::{
-    GgufArtifact, ModelDefinition, ModelRef, ModelRuntime, TranscriptionModelId,
+    GgufArtifact, HINGLISH_LANGUAGE, ModelDefinition, ModelRef, ModelRuntime, TranscriptionModelId,
     TranscriptionSelection, is_known_language, known_language, models_dir,
 };
 
@@ -621,7 +621,13 @@ fn profile(header: &GgufHeader, file_name: &str, types: TensorTypes) -> Result<P
         .into_iter()
         .flatten()
     {
-        let language = language.trim().to_lowercase();
+        let language = language.trim();
+        // The one mixed-case code: lowercasing it would make it unknown.
+        let language = if language.eq_ignore_ascii_case(HINGLISH_LANGUAGE) {
+            HINGLISH_LANGUAGE.to_owned()
+        } else {
+            language.to_lowercase()
+        };
         if is_known_language(&language) && !languages.contains(&language) {
             languages.push(language);
         }
@@ -1584,6 +1590,70 @@ mod tests {
         );
         assert!(whisper.accepts_language_hint);
         assert!(!whisper.supports_language_detection);
+    }
+
+    fn whisper_import(languages: &[&str], detects_language: bool) -> ModelDefinition {
+        let header = gguf_header::tests::read_header(gguf(
+            &[
+                ("general.architecture", "whisper"),
+                ("general.name", "Hinglish Whisper"),
+                ("stt.variant", "whisper-large-v3-turbo"),
+            ],
+            &[("general.languages", languages)],
+            &[("stt.capability.lang_detect", detects_language)],
+            &[("a", 8, 64)],
+        ));
+        let profile = profile(&header, "file", TensorTypes::STANDARD).unwrap();
+        let manifest = Manifest {
+            name: profile.name.clone(),
+            metadata_name: profile.name,
+            architecture: profile.architecture,
+            variant: profile.variant,
+            languages: profile.languages,
+            detects_language: profile.detects_language,
+            bytes: 1,
+            sha256: "2b".repeat(32),
+            source: "file".into(),
+            license: None,
+            repository: None,
+            imported_at: 0,
+            path: None,
+            origin: None,
+            k_quants: false,
+        };
+        build(CustomModelId::from_sha256(&manifest.sha256), &manifest)
+    }
+
+    #[test]
+    fn an_import_that_hears_hindi_and_english_offers_hinglish() {
+        let hindi_and_english = whisper_import(&["en", "hi"], true);
+        assert!(hindi_and_english.supports_language(HINGLISH_LANGUAGE));
+        assert!(
+            hindi_and_english
+                .language_choices()
+                .contains(&HINGLISH_LANGUAGE)
+        );
+        assert_eq!(
+            hindi_and_english.runtime_language_hint(HINGLISH_LANGUAGE),
+            None
+        );
+        // Without detection the engine would be left to guess.
+        assert!(!whisper_import(&["en", "hi"], false).supports_language(HINGLISH_LANGUAGE));
+        assert!(!whisper_import(&["en"], true).supports_language(HINGLISH_LANGUAGE));
+    }
+
+    #[test]
+    fn an_import_that_declares_hinglish_keeps_the_code_as_written() {
+        // The header's codes are lowercased, but this one is mixed case.
+        let declared = whisper_import(&["hi-Latn", "hi-latn", "en"], true);
+        assert_eq!(declared.languages.as_ref(), [HINGLISH_LANGUAGE, "en"]);
+        assert!(declared.supports_language(HINGLISH_LANGUAGE));
+        // A dedicated Hinglish import declaring only `hi-Latn` stays selectable
+        // even without multi-language detection.
+        let dedicated = whisper_import(&["hi-Latn"], false);
+        assert_eq!(dedicated.default_language(), HINGLISH_LANGUAGE);
+        assert!(dedicated.supports_language(HINGLISH_LANGUAGE));
+        assert_eq!(dedicated.runtime_language_hint(HINGLISH_LANGUAGE), None);
     }
 
     #[test]

@@ -428,8 +428,9 @@ fn an_empty_prompt_drops_nothing() {
     assert_eq!(silence, transcribe_cpp::Transcript::default());
 }
 
-fn validate_auto(
+fn validate_language(
     model: crate::transcription::models::TranscriptionModelId,
+    language: &str,
     supports_language_detect: bool,
 ) -> Result<Option<String>> {
     let definition = crate::transcription::models::definition(model);
@@ -443,10 +444,17 @@ fn validate_auto(
         artifact.variant.as_ref(),
         &TranscriptionSelection {
             model,
-            language: AUTO_LANGUAGE.into(),
+            language: language.into(),
         },
         supports_language_detect,
     )
+}
+
+fn validate_auto(
+    model: crate::transcription::models::TranscriptionModelId,
+    supports_language_detect: bool,
+) -> Result<Option<String>> {
+    validate_language(model, AUTO_LANGUAGE, supports_language_detect)
 }
 
 #[test]
@@ -514,4 +522,62 @@ fn only_a_prompt_run_corrects_sounds_like_spellings() {
             "a warm-up reads no vocabulary and corrects nothing"
         );
     }
+}
+
+#[test]
+fn hinglish_needs_detection_and_never_hands_the_engine_a_language() {
+    use crate::transcription::models::TranscriptionModelId;
+
+    let whisper = TranscriptionModelId::WhisperLargeV3Turbo;
+    assert_eq!(
+        validate_language(whisper, HINGLISH_LANGUAGE, true).unwrap(),
+        None
+    );
+    let error = validate_language(whisper, HINGLISH_LANGUAGE, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("automatic language detection"), "{error}");
+    // Hindi keeps its hint.
+    assert_eq!(
+        validate_language(whisper, "hi", true).unwrap().as_deref(),
+        Some("hi")
+    );
+}
+
+#[test]
+fn hinglish_sends_no_vocabulary_prompt_but_still_corrects_sounds_like_spellings() {
+    for romanize in [false, true] {
+        assert_eq!(
+            prompt_budget(VocabularySlot::Prompt(500), romanize),
+            (!romanize).then_some(500)
+        );
+        assert_eq!(prompt_budget(VocabularySlot::Bias, romanize), None);
+        assert_eq!(prompt_budget(VocabularySlot::None, romanize), None);
+    }
+    // The correction follows the slot, not whether a prompt went out.
+    assert!(corrects_sounds_like(
+        VocabularySlot::Prompt(500),
+        RunKind::Transcript
+    ));
+    assert!(allows_streaming(false));
+    assert!(!allows_streaming(true));
+}
+
+#[test]
+fn retained_segments_renumber_their_words_and_rebuild_the_text() {
+    let mut kept = transcript(&["one two", "drop me", "three", "four five"]);
+    rewrite_segments(&mut kept, |segment, words| {
+        words.retain(|word| word.text != "five");
+        segment.text != "drop me"
+    });
+    assert_eq!(words(&kept), ["one", "two", "three", "four"]);
+    assert_eq!(kept.text, "one two three four five");
+    let spans: Vec<(i32, i32)> = kept
+        .segments
+        .iter()
+        .map(|segment| (segment.first_word, segment.n_words))
+        .collect();
+    assert_eq!(spans, [(0, 2), (2, 1), (3, 1)]);
+    let owners: Vec<i32> = kept.words.iter().map(|word| word.seg_index).collect();
+    assert_eq!(owners, [0, 0, 1, 2]);
 }
