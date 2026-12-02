@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{Result, WrapErr, eyre};
 
 use crate::transcription::models::{
-    AUTO_LANGUAGE, ModelDefinition, ModelRuntime, TranscriptionSelection,
+    AUTO_LANGUAGE, HINGLISH_LANGUAGE, ModelDefinition, ModelRuntime, TranscriptionSelection,
 };
 use crate::transcription::stream_tuning::{StreamCache, StreamMenus, StreamTuning};
 use crate::transcription::transcript::TimestampLevel;
@@ -73,11 +73,13 @@ pub(crate) fn validate_gguf_artifact(
     }
     // Auto gates a hint, so it needs detection only from a model that takes
     // one: a no-hint head (Parakeet v3, Granite) hears the language itself,
-    // whatever its file's lang_detect metadata says.
-    if selection.language == AUTO_LANGUAGE
-        && definition.accepts_language_hint
-        && !supports_language_detect
-    {
+    // whatever its file's lang_detect metadata says. Hinglish needs detection
+    // on multilingual models, while an import that explicitly declares
+    // `hi-Latn` is already a Hinglish specialist.
+    let needs_detect = selection.language == AUTO_LANGUAGE
+        || (selection.language == HINGLISH_LANGUAGE
+            && !definition.languages.contains(&HINGLISH_LANGUAGE));
+    if needs_detect && definition.accepts_language_hint && !supports_language_detect {
         return Err(eyre!(
             "{} does not advertise automatic language detection",
             definition.name
@@ -165,6 +167,23 @@ fn corrects_sounds_like(vocabulary: VocabularySlot, kind: RunKind) -> bool {
     kind.takes_vocabulary() && matches!(vocabulary, VocabularySlot::Prompt(_))
 }
 
+/// How many characters of vocabulary a whole-clip run puts in its prompt.
+/// Hinglish puts none: a list of English terms pulls the decode towards
+/// English and glues words together (`officemen`). Its sounds-like spellings
+/// are still corrected, since that follows the slot, not the prompt.
+fn prompt_budget(vocabulary: VocabularySlot, romanize_hinglish: bool) -> Option<usize> {
+    match vocabulary {
+        VocabularySlot::Prompt(max_chars) if !romanize_hinglish => Some(max_chars),
+        _ => None,
+    }
+}
+
+/// Whether this session may probe live streaming. Streaming dictation bypasses
+/// `run_as`, so Hinglish stays on the offline path to guarantee romanization.
+fn allows_streaming(romanize_hinglish: bool) -> bool {
+    !romanize_hinglish
+}
+
 /// A run this recent leaves the weights resident (ggml keeps them so for three
 /// minutes), so a prewarm after it would only repeat work.
 const RECENT_RUN: Duration = Duration::from_secs(60);
@@ -177,6 +196,9 @@ pub(crate) struct OfflineGgufSession {
     last_run: Option<Instant>,
     /// How runs take the vocabulary.
     vocabulary: VocabularySlot,
+    /// Whether this is the Hinglish (`hi-Latn`) language: its transcripts
+    /// are romanized after each run.
+    romanize_hinglish: bool,
     /// The file's architecture, read once: Whisper trims its near-silent
     /// edges before a run.
     architecture: String,
@@ -202,7 +224,10 @@ impl OfflineGgufSession {
         Ok(())
     }
 
-    pub(crate) fn new(model: transcribe_cpp::Model) -> transcribe_cpp::Result<Self> {
+    pub(crate) fn new(
+        model: transcribe_cpp::Model,
+        romanize_hinglish: bool,
+    ) -> transcribe_cpp::Result<Self> {
         let options = session_options(model.device()?.device_type);
         let session = model.session_with(&options)?;
         let vocabulary = VocabularySlot::of(&model);
@@ -213,6 +238,7 @@ impl OfflineGgufSession {
             options,
             last_run: None,
             vocabulary,
+            romanize_hinglish,
             architecture,
             streaming: StreamCache::default(),
             stream_menus: None,
@@ -247,8 +273,10 @@ impl OfflineGgufSession {
                     None => Cow::Borrowed(options),
                 }
             }
-            VocabularySlot::Prompt(max_chars) if !stream && options.prompt.is_none() => {
-                match crate::dictation::vocabulary::transcription_prompt(max_chars) {
+            VocabularySlot::Prompt(_) if !stream && options.prompt.is_none() => {
+                match prompt_budget(self.vocabulary, self.romanize_hinglish)
+                    .and_then(crate::dictation::vocabulary::transcription_prompt)
+                {
                     Some(prompt) => Cow::Owned(transcribe_cpp::RunOptions {
                         prompt: Some(prompt),
                         ..options.clone()
@@ -283,6 +311,12 @@ impl OfflineGgufSession {
     /// later: a session that fails one never streams at all.
     pub(crate) fn probe_stream(&mut self, options: &transcribe_cpp::RunOptions, model_path: &Path) {
         use transcribe_cpp::DeviceType;
+        // Streaming dictation reads the engine's partials and final text
+        // directly, bypassing `run_as`; keep Hinglish on the offline path so
+        // every transcript goes through romanization and cleanup.
+        if !allows_streaming(self.romanize_hinglish) {
+            return;
+        }
         let forced = match std::env::var("HEX_STREAMING").as_deref() {
             Ok("0") => return,
             Ok("1") => true,
@@ -503,6 +537,7 @@ impl OfflineGgufSession {
         // after the run instead, and a model with no vocabulary slot doesn't
         // get the list at all.
         let correct_spellings = corrects_sounds_like(self.vocabulary, kind);
+        let romanize = self.romanize_hinglish && kind.takes_vocabulary();
         let result =
             keep_repetition_partial(session.run(samples, &options)).map(|mut transcript| {
                 // Only the vocabulary sets a prompt, and a warm-up leaves it
@@ -512,6 +547,9 @@ impl OfflineGgufSession {
                     drop_prompt_echo(&mut transcript, prompt);
                 }
                 drop_subtitle_credit(&mut transcript);
+                if romanize {
+                    crate::transcription::hinglish::clean_transcript(&mut transcript);
+                }
                 if correct_spellings {
                     crate::dictation::vocabulary::correct_sounds_like(&mut transcript);
                 }
@@ -929,22 +967,35 @@ fn drop_prompt_echo(transcript: &mut transcribe_cpp::Transcript, prompt: &str) {
     {
         return;
     }
+    rewrite_segments(transcript, |segment, _| !echoes(&segment.text));
+}
+
+/// Keeps the segments `keep` accepts, in order, and renumbers what points
+/// into them: each segment's `first_word` and `n_words` span its own words
+/// in `transcript.words`, every word's `seg_index` is its segment's
+/// position, and `text` is the kept segments joined. `keep` may rewrite its
+/// segment and remove or rewrite that segment's words; a word outside every
+/// segment is dropped.
+pub(crate) fn rewrite_segments(
+    transcript: &mut transcribe_cpp::Transcript,
+    mut keep: impl FnMut(&mut transcribe_cpp::Segment, &mut Vec<transcribe_cpp::Word>) -> bool,
+) {
     let words = std::mem::take(&mut transcript.words);
     let mut segments = Vec::new();
     for mut segment in std::mem::take(&mut transcript.segments) {
-        if echoes(&segment.text) {
-            continue;
-        }
         let first = (segment.first_word.max(0) as usize).min(words.len());
         let last = (first + segment.n_words.max(0) as usize).min(words.len());
-        segment.first_word = transcript.words.len() as i32;
+        let mut own = words[first..last].to_vec();
+        if !keep(&mut segment, &mut own) {
+            continue;
+        }
         let index = segments.len() as i32;
-        transcript
-            .words
-            .extend(words[first..last].iter().cloned().map(|mut word| {
-                word.seg_index = index;
-                word
-            }));
+        segment.first_word = transcript.words.len() as i32;
+        segment.n_words = own.len() as i32;
+        transcript.words.extend(own.into_iter().map(|mut word| {
+            word.seg_index = index;
+            word
+        }));
         segments.push(segment);
     }
     transcript.text = segments

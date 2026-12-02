@@ -1,7 +1,7 @@
 //! The languages Hex names. The catalog order is the order defaults,
 //! validation, the CLI, and the API use; menus sort it by name.
 
-use super::models::AUTO_LANGUAGE;
+use super::models::{AUTO_LANGUAGE, HINGLISH_LANGUAGE};
 
 pub const LANGUAGES: &[(&str, &str)] = &[
     (AUTO_LANGUAGE, "Auto"),
@@ -17,6 +17,7 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("it", "Italian"),
     ("ar", "Arabic"),
     ("hi", "Hindi"),
+    (HINGLISH_LANGUAGE, "Hinglish (Romanized)"),
     ("bn", "Bangla"),
     ("vi", "Vietnamese"),
     ("ru", "Russian"),

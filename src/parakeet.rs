@@ -23,7 +23,7 @@ use crate::transcription::WarmTranscriber;
 use crate::transcription::engine::{PendingTranscript, TranscriptionEngine};
 use crate::transcription::gguf_session::{OfflineGgufSession, output_truncated};
 use crate::transcription::models::{
-    TranscriptionModelId, TranscriptionSelection, model_path, validate,
+    HINGLISH_LANGUAGE, TranscriptionModelId, TranscriptionSelection, model_path, validate,
 };
 
 pub struct Parakeet {
@@ -1195,7 +1195,9 @@ impl Parakeet {
             }
             options.language = runtime_language;
         }
-        let session = OfflineGgufSession::new(model)?;
+        let romanize_hinglish =
+            selection.is_some_and(|selection| selection.language == HINGLISH_LANGUAGE);
+        let session = OfflineGgufSession::new(model, romanize_hinglish)?;
         let weights_bytes = std::fs::metadata(model_path).map_or(0, |meta| meta.len() as usize);
         Ok(Self {
             session,
